@@ -64,11 +64,18 @@ export interface CameraTelemetry {
   fps: number;
   kbps: number;
   lastLog: number;
+  deviceName?: string;
+  address?: string | null;
+  lat?: number | null;
+  lng?: number | null;
 }
 
 export interface SavedCameraDevice {
   roomId: string;
   name: string;
+  address?: string | null;
+  lat?: number | null;
+  lng?: number | null;
   pin?: string;
   locked?: boolean;
   addedAt: number;

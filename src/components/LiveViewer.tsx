@@ -6,6 +6,7 @@ import {
   Ear,
   Flashlight,
   Loader2,
+  MapPin,
   Maximize2,
   MessageSquare,
   Mic,
@@ -13,14 +14,16 @@ import {
   Minimize2,
   Moon,
   RefreshCw,
+  ShieldX,
   SlidersHorizontal,
+  Smartphone,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import {SignalingClient} from '../lib/wsClient';
 import {capSdpBitrate, INTERNET_ICE_SERVERS} from '../lib/webrtc';
-import {saveHourlySegment} from '../lib/storageManager';
+import {loadSavedStorageTarget, saveHourlySegment} from '../lib/storageManager';
+import {SignalingClient} from '../lib/wsClient';
 import {
   BANDWIDTH_PROFILES,
   BandwidthPreset,
@@ -33,11 +36,20 @@ interface LiveViewerProps {
   mode: 'internet' | 'bluetooth_pan' | 'bluetooth_ble';
   roomId: string;
   cameraName: string;
+  initialAddress?: string | null;
+  initialLat?: number | null;
+  initialLng?: number | null;
   storageTarget?: StorageTarget;
   externalStream?: MediaStream | null;
   bleFrameUrl?: string | null;
   bleBattery?: number | null;
   onSendBleCommand?: (cmd: string) => Promise<void>;
+  onCameraMetadata?: (meta: {
+    name?: string;
+    address?: string | null;
+    lat?: number | null;
+    lng?: number | null;
+  }) => void;
   onRecordingSaved: () => void;
   onClose: () => void;
 }
@@ -53,15 +65,29 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
   mode,
   roomId,
   cameraName,
-  storageTarget = 'cloud',
+  initialAddress = null,
+  initialLat = null,
+  initialLng = null,
+  storageTarget,
   externalStream = null,
   bleFrameUrl = null,
   bleBattery = null,
   onSendBleCommand,
+  onCameraMetadata,
   onRecordingSaved,
   onClose,
 }) => {
+  const effectiveStorage = storageTarget ?? loadSavedStorageTarget();
+
   const [displayName, setDisplayName] = useState(cameraName);
+  const [camAddress, setCamAddress] = useState<string | null>(initialAddress);
+  const [camLat, setCamLat] = useState<number | null>(initialLat);
+  const [camLng, setCamLng] = useState<number | null>(initialLng);
+
+  const [authStatus, setAuthStatus] = useState<'pending' | 'authorized' | 'denied'>(
+    mode === 'internet' ? 'pending' : 'authorized'
+  );
+  const [denyReason, setDenyReason] = useState<string | null>(null);
   const [cameraOnline, setCameraOnline] = useState(mode !== 'internet');
   const [telemetry, setTelemetry] = useState<CameraTelemetry | null>(null);
   const [transport, setTransport] = useState<'auto' | 'relay' | 'webrtc'>('auto');
@@ -74,7 +100,7 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
   const [totalBytes, setTotalBytes] = useState(0);
   const [elapsedSec, setElapsedSec] = useState(0);
 
-  // Controls state
+  // Viewer Controls state (all 11 tools live exclusively on Viewer)
   const [listenAudio, setListenAudio] = useState(true);
   const [talkActive, setTalkActive] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
@@ -100,7 +126,6 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
   const talkRecorderRef = useRef<MediaRecorder | null>(null);
   const webrtcHasVideoRef = useRef(false);
 
-  // Recording refs
   const recCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const recTimerRef = useRef<number | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -110,14 +135,26 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
   const bytesWindowRef = useRef(0);
   const prevRtcBytesRef = useRef(0);
 
-  // Keep reactive UI toggles in refs so WebSocket connection stays rock-solid
-  const livePrefsRef = useRef({transport, preset, listenAudio, storageTarget});
-  livePrefsRef.current = {transport, preset, listenAudio, storageTarget};
+  const livePrefsRef = useRef({
+    transport,
+    preset,
+    listenAudio,
+    effectiveStorage,
+    onCameraMetadata,
+  });
+  livePrefsRef.current = {
+    transport,
+    preset,
+    listenAudio,
+    effectiveStorage,
+    onCameraMetadata,
+  };
 
   useEffect(() => {
+    if (authStatus !== 'authorized') return;
     const t = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
     return () => window.clearInterval(t);
-  }, []);
+  }, [authStatus]);
 
   useEffect(() => {
     if (!isRecording) {
@@ -136,6 +173,7 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
       videoRef.current.play().catch(() => {});
       setActiveFeed('webrtc');
       setCameraOnline(true);
+      setAuthStatus('authorized');
     }
   }, [mode, externalStream, listenAudio]);
 
@@ -177,15 +215,22 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
     return () => window.clearInterval(id);
   }, [activeFeed]);
 
-  // Internet Signaling + WebRTC + Low-BW Relay (stable connection per roomId)
+  // Internet Signaling + Authorization + WebRTC + Low-BW Relay
   useEffect(() => {
     if (mode !== 'internet') return;
+
+    const viewerPlatform = /iPhone|iPad/i.test(navigator.userAgent)
+      ? 'Viewer iOS'
+      : /Android/i.test(navigator.userAgent)
+      ? 'Viewer Android'
+      : 'Viewer Device';
 
     const client = new SignalingClient((connected) => {
       if (connected) {
         client.send({
           type: 'viewer:join',
           roomId,
+          viewerLabel: viewerPlatform,
         });
       }
     });
@@ -220,6 +265,7 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
         }
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
+          videoRef.current.muted = !livePrefsRef.current.listenAudio;
           videoRef.current.play().catch(() => {});
         }
       };
@@ -247,28 +293,67 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
       });
     };
 
+    const applyCameraMeta = (msg: Record<string, unknown>) => {
+      const nextName = typeof msg.cameraName === 'string' ? msg.cameraName : undefined;
+      const nextAddr = typeof msg.address === 'string' ? msg.address : undefined;
+      const nextLat = typeof msg.lat === 'number' ? msg.lat : undefined;
+      const nextLng = typeof msg.lng === 'number' ? msg.lng : undefined;
+
+      if (nextName) setDisplayName(nextName);
+      if (nextAddr !== undefined) setCamAddress(nextAddr);
+      if (nextLat !== undefined) setCamLat(nextLat);
+      if (nextLng !== undefined) setCamLng(nextLng);
+
+      if (nextName || nextAddr !== undefined || nextLat !== undefined) {
+        livePrefsRef.current.onCameraMetadata?.({
+          name: nextName,
+          address: nextAddr,
+          lat: nextLat,
+          lng: nextLng,
+        });
+      }
+    };
+
     const unsub = client.subscribe(async (msg) => {
       const type = msg.type as string;
-      if (type === 'viewer:joined') {
+      if (type === 'viewer:pending') {
+        setAuthStatus('pending');
         setCameraOnline(Boolean(msg.cameraOnline));
         if (typeof msg.cameraName === 'string') setDisplayName(msg.cameraName);
-        if (msg.telemetry) setTelemetry(msg.telemetry as CameraTelemetry);
+      } else if (type === 'viewer:denied') {
+        setAuthStatus('denied');
+        setDenyReason(typeof msg.reason === 'string' ? msg.reason : 'Access denied by camera phone.');
+      } else if (type === 'viewer:authorized' || type === 'viewer:joined') {
+        setAuthStatus('authorized');
+        setCameraOnline(Boolean(msg.cameraOnline));
+        applyCameraMeta(msg);
+        if (msg.telemetry) {
+          const t = msg.telemetry as CameraTelemetry;
+          setTelemetry(t);
+          if (t.address) setCamAddress(t.address);
+          if (typeof t.lat === 'number') setCamLat(t.lat);
+          if (typeof t.lng === 'number') setCamLng(t.lng);
+        }
         if (typeof msg.lastSnapshot === 'string') setRelayFrame(msg.lastSnapshot);
       } else if (type === 'camera:online') {
         setCameraOnline(true);
-        if (typeof msg.cameraName === 'string') setDisplayName(msg.cameraName);
+        applyCameraMeta(msg);
         if (msg.telemetry) setTelemetry(msg.telemetry as CameraTelemetry);
       } else if (type === 'camera:offline') {
         setCameraOnline(false);
         setKbps(0);
       } else if (type === 'room:telemetry') {
-        if (typeof msg.cameraName === 'string') setDisplayName(msg.cameraName);
+        applyCameraMeta(msg);
         if (msg.telemetry) {
           const t = msg.telemetry as CameraTelemetry;
           setTelemetry(t);
+          if (t.address) setCamAddress(t.address);
+          if (typeof t.lat === 'number') setCamLat(t.lat);
+          if (typeof t.lng === 'number') setCamLng(t.lng);
           if (t.motion) setMotionAlert(true);
         }
       } else if (type === 'relay:frame' && typeof msg.frame === 'string') {
+        setAuthStatus('authorized');
         if (livePrefsRef.current.transport === 'webrtc' && webrtcHasVideoRef.current) return;
         setCameraOnline(true);
         setRelayFrame(msg.frame);
@@ -286,11 +371,12 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
           setActiveFeed('relay');
         }
       } else if (type === 'relay:audio' && msg.from === 'camera' && typeof msg.chunk === 'string') {
-        if (livePrefsRef.current.listenAudio) {
+        if (livePrefsRef.current.listenAudio && !(webrtcHasVideoRef.current && activeFeed === 'webrtc')) {
           const audio = new Audio(msg.chunk);
           audio.play().catch(() => {});
         }
       } else if (type === 'rtc:offer' && msg.payload) {
+        setAuthStatus('authorized');
         await setupWebRtcOffer(msg.payload as RTCSessionDescriptionInit);
       } else if (type === 'rtc:ice' && msg.payload && pcRef.current) {
         try {
@@ -307,12 +393,13 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
       pcRef.current?.close();
       client.disconnect();
     };
-  }, [mode, roomId]);
+  }, [mode, roomId, activeFeed]);
 
   useEffect(() => {
     if (mode === 'bluetooth_ble' && bleFrameUrl) {
       setActiveFeed('ble');
       setCameraOnline(true);
+      setAuthStatus('authorized');
     }
   }, [mode, bleFrameUrl]);
 
@@ -332,12 +419,18 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
     [mode, roomId, onSendBleCommand]
   );
 
+  const stopTalk = useCallback(() => {
+    if (talkRecorderRef.current && talkRecorderRef.current.state === 'recording') {
+      talkRecorderRef.current.stop();
+    }
+    talkStreamRef.current?.getTracks().forEach((t) => t.stop());
+    talkStreamRef.current = null;
+    setTalkActive(false);
+  }, []);
+
   const toggleTalk = async () => {
     if (talkActive) {
-      talkRecorderRef.current?.stop();
-      talkStreamRef.current?.getTracks().forEach((t) => t.stop());
-      talkStreamRef.current = null;
-      setTalkActive(false);
+      stopTalk();
       return;
     }
     try {
@@ -373,7 +466,15 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
       }
     } catch {
       setRecStatus('Microphone permission denied');
+      window.setTimeout(() => setRecStatus(null), 2500);
     }
+  };
+
+  const handleMuteAll = () => {
+    setListenAudio(false);
+    stopTalk();
+    setRecStatus('Audio muted');
+    window.setTimeout(() => setRecStatus(null), 1500);
   };
 
   const toggleRecording = () => {
@@ -406,8 +507,8 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
       }
       ctx.filter = 'none';
 
-      ctx.fillStyle = 'rgba(0,0,0,0.7)';
-      ctx.fillRect(8, canvas.height - 26, 220, 20);
+      ctx.fillStyle = 'rgba(0,0,0,0.75)';
+      ctx.fillRect(8, canvas.height - 26, 250, 20);
       ctx.fillStyle = '#ffffff';
       ctx.font = '12px monospace';
       ctx.fillText(`ID:${roomId} ${new Date().toLocaleTimeString()}`, 12, canvas.height - 12);
@@ -443,7 +544,7 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
       setRecStatus('Saving recording...');
       try {
         const res = await saveHourlySegment({
-          target: livePrefsRef.current.storageTarget,
+          target: livePrefsRef.current.effectiveStorage,
           blob,
           cameraId: roomId,
           cameraName: displayName,
@@ -505,7 +606,7 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
     mode === 'bluetooth_ble'
       ? 'Bluetooth BLE'
       : mode === 'bluetooth_pan'
-      ? 'Bluetooth PAN'
+      ? 'Offline BT / Hotspot'
       : kbps === 0
       ? cameraOnline
         ? 'Connected'
@@ -518,25 +619,29 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
     filter: `${nightLocal ? 'grayscale(1) ' : ''}brightness(${brightness}%) contrast(${contrast}%)`,
   };
 
+  const coordsText =
+    camLat !== null && camLng !== null ? `${camLat.toFixed(5)}, ${camLng.toFixed(5)}` : null;
+
   return (
     <div ref={containerRef} className="fixed inset-0 z-30 flex flex-col bg-black text-white">
+      {/* Top Header */}
       <header className="flex items-center justify-between border-b border-neutral-800 px-4 py-2.5">
-        <div className="flex items-center gap-3">
-          <span className="inline-flex items-center gap-1 text-xs font-mono tabular-nums text-neutral-300">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="inline-flex items-center gap-1 text-xs font-mono tabular-nums text-neutral-300 shrink-0">
             <Battery className="h-4 w-4" />
             {batteryPct !== null ? `${batteryPct}%` : '--%'}
           </span>
-          <span className="text-xs font-semibold">
-            {displayName} ({roomId})
+          <span className="truncate text-xs font-semibold">
+            ID:{roomId} · {displayName}
           </span>
           {isRecording && (
-            <span className="border border-white bg-white px-1.5 py-0.5 text-[10px] font-bold text-black tabular-nums">
+            <span className="shrink-0 border border-white bg-white px-1.5 py-0.5 text-[10px] font-bold text-black tabular-nums">
               REC {formatDuration(recSec)}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={toggleFullscreen}
@@ -556,57 +661,110 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
         </div>
       </header>
 
+      {/* Camera Identity, Phone Name, Address & Location Strip (visible once authorized) */}
+      {authStatus === 'authorized' && (
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-neutral-900 bg-neutral-950 px-4 py-1.5 text-[11px] text-neutral-300">
+          <div className="flex items-center gap-2 min-w-0">
+            <Smartphone className="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+            <span className="font-mono font-bold text-white">ID:{roomId}</span>
+            <span className="truncate">{displayName}</span>
+          </div>
+          <div className="flex items-center gap-1.5 min-w-0 text-neutral-400">
+            <MapPin className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">
+              {camAddress || coordsText || 'Location unavailable'}
+              {camAddress && coordsText ? ` (${coordsText})` : ''}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Main Live Feed Viewport */}
       <div className="relative flex flex-1 items-center justify-center overflow-hidden bg-black">
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted={!listenAudio}
-          style={videoFilterStyle}
-          className={`max-h-full max-w-full object-contain ${activeFeed === 'webrtc' ? 'block' : 'hidden'}`}
-        />
-
-        {activeFeed !== 'webrtc' && currentImageSrc && (
-          <img
-            ref={imgRef}
-            src={currentImageSrc}
-            alt={`${displayName} live feed`}
-            style={videoFilterStyle}
-            className="max-h-full max-w-full object-contain"
-            referrerPolicy="no-referrer"
-          />
-        )}
-
-        {!currentImageSrc && activeFeed !== 'webrtc' && (
-          <div className="flex flex-col items-center justify-center gap-2 p-6 text-center text-xs text-neutral-400">
+        {authStatus === 'pending' && (
+          <div className="flex flex-col items-center justify-center gap-3 p-6 text-center max-w-xs">
             <Loader2 className="h-8 w-8 animate-spin text-white" />
-            <div className="font-semibold text-white">
-              {cameraOnline ? 'Receiving live stream...' : 'Waiting for camera connection...'}
-            </div>
-            <div className="font-mono">Phone ID: {roomId}</div>
+            <div className="text-sm font-bold">Waiting for Camera Authorization</div>
+            <p className="text-xs text-neutral-400">
+              {cameraOnline
+                ? `Tap "Authorize" on Camera phone (ID: ${roomId}) to start live viewing.`
+                : `Waiting for Camera phone (ID: ${roomId}) to come online...`}
+            </p>
           </div>
         )}
 
-        {motionAlert && (
-          <div className="pointer-events-none absolute inset-2 border-2 border-white">
-            <span className="bg-white px-2 py-0.5 text-[10px] font-bold text-black">MOTION</span>
+        {authStatus === 'denied' && (
+          <div className="flex flex-col items-center justify-center gap-3 p-6 text-center max-w-xs border border-white bg-neutral-950">
+            <ShieldX className="h-8 w-8 text-white" />
+            <div className="text-sm font-bold">Connection Denied</div>
+            <p className="text-xs text-neutral-400">
+              {denyReason || 'The camera phone denied this connection request.'}
+            </p>
+            <button
+              type="button"
+              onClick={onClose}
+              className="mt-1 border border-white bg-white px-5 py-2 text-xs font-bold text-black min-h-[40px]"
+            >
+              Back
+            </button>
           </div>
         )}
 
-        {recStatus && (
-          <div className="absolute top-3 left-1/2 -translate-x-1/2 border border-white bg-black px-3 py-1.5 text-xs text-white">
-            {recStatus}
-          </div>
+        {authStatus === 'authorized' && (
+          <>
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted={!listenAudio}
+              style={videoFilterStyle}
+              className={`max-h-full max-w-full object-contain ${activeFeed === 'webrtc' ? 'block' : 'hidden'}`}
+            />
+
+            {activeFeed !== 'webrtc' && currentImageSrc && (
+              <img
+                ref={imgRef}
+                src={currentImageSrc}
+                alt={`${displayName} live feed`}
+                style={videoFilterStyle}
+                className="max-h-full max-w-full object-contain"
+                referrerPolicy="no-referrer"
+              />
+            )}
+
+            {!currentImageSrc && activeFeed !== 'webrtc' && (
+              <div className="flex flex-col items-center justify-center gap-2 p-6 text-center text-xs text-neutral-400">
+                <Loader2 className="h-8 w-8 animate-spin text-white" />
+                <div className="font-semibold text-white">
+                  {cameraOnline ? 'Receiving live stream...' : 'Waiting for camera connection...'}
+                </div>
+                <div className="font-mono">Camera ID: {roomId}</div>
+              </div>
+            )}
+
+            {motionAlert && (
+              <div className="pointer-events-none absolute inset-2 border-2 border-white">
+                <span className="bg-white px-2 py-0.5 text-[10px] font-bold text-black">MOTION</span>
+              </div>
+            )}
+
+            {recStatus && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 border border-white bg-black px-3 py-1.5 text-xs text-white">
+                {recStatus}
+              </div>
+            )}
+          </>
         )}
       </div>
 
-      {/* Action Toolbar */}
+      {/* Viewer Action Toolbar (All remote tools strictly on Viewer) */}
       <div className="border-t border-neutral-800 bg-black">
         <div className="flex items-center gap-1 overflow-x-auto px-2 py-2">
           <button
             type="button"
+            disabled={authStatus !== 'authorized'}
             onClick={() => setListenAudio((p) => !p)}
-            className={`flex min-w-[68px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] ${
+            className={`flex min-w-[68px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] disabled:opacity-40 ${
               listenAudio ? 'border-white bg-white text-black font-semibold' : 'border-neutral-800 text-neutral-300'
             }`}
           >
@@ -616,8 +774,9 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
 
           <button
             type="button"
+            disabled={authStatus !== 'authorized'}
             onClick={toggleTalk}
-            className={`flex min-w-[68px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] ${
+            className={`flex min-w-[68px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] disabled:opacity-40 ${
               talkActive ? 'border-white bg-white text-black font-semibold' : 'border-neutral-800 text-neutral-300'
             }`}
           >
@@ -627,8 +786,13 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
 
           <button
             type="button"
-            onClick={() => setListenAudio(false)}
-            className="flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border border-neutral-800 py-2 px-2 text-[10px] text-neutral-300 hover:border-white min-h-[54px]"
+            disabled={authStatus !== 'authorized'}
+            onClick={handleMuteAll}
+            className={`flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] disabled:opacity-40 ${
+              !listenAudio && !talkActive
+                ? 'border-white bg-white text-black font-semibold'
+                : 'border-neutral-800 text-neutral-300 hover:border-white'
+            }`}
           >
             <VolumeX className="h-4 w-4" />
             <span>MUTE</span>
@@ -636,8 +800,9 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
 
           <button
             type="button"
+            disabled={authStatus !== 'authorized'}
             onClick={toggleRecording}
-            className={`flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] ${
+            className={`flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] disabled:opacity-40 ${
               isRecording ? 'border-white bg-white text-black font-bold' : 'border-neutral-800 text-neutral-300'
             }`}
           >
@@ -647,8 +812,9 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
 
           <button
             type="button"
+            disabled={authStatus !== 'authorized'}
             onClick={() => sendCommand('flip')}
-            className="flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border border-neutral-800 py-2 px-2 text-[10px] text-neutral-300 hover:border-white min-h-[54px]"
+            className="flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border border-neutral-800 py-2 px-2 text-[10px] text-neutral-300 hover:border-white min-h-[54px] disabled:opacity-40"
           >
             <RefreshCw className="h-4 w-4" />
             <span>FLIP</span>
@@ -656,8 +822,9 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
 
           <button
             type="button"
+            disabled={authStatus !== 'authorized'}
             onClick={() => setShowDisplayPanel((p) => !p)}
-            className={`flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] ${
+            className={`flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] disabled:opacity-40 ${
               showDisplayPanel ? 'border-white bg-white text-black font-semibold' : 'border-neutral-800 text-neutral-300'
             }`}
           >
@@ -667,8 +834,9 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
 
           <button
             type="button"
+            disabled={authStatus !== 'authorized'}
             onClick={() => sendCommand('torch')}
-            className={`flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] ${
+            className={`flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] disabled:opacity-40 ${
               telemetry?.torch ? 'border-white bg-white text-black font-semibold' : 'border-neutral-800 text-neutral-300'
             }`}
           >
@@ -678,11 +846,12 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
 
           <button
             type="button"
+            disabled={authStatus !== 'authorized'}
             onClick={() => {
               setNightLocal((p) => !p);
               sendCommand('night');
             }}
-            className={`flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] ${
+            className={`flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border py-2 px-2 text-[10px] min-h-[54px] disabled:opacity-40 ${
               nightLocal || telemetry?.night ? 'border-white bg-white text-black font-semibold' : 'border-neutral-800 text-neutral-300'
             }`}
           >
@@ -692,8 +861,9 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
 
           <button
             type="button"
+            disabled={authStatus !== 'authorized'}
             onClick={() => setShowTtsModal(true)}
-            className="flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border border-neutral-800 py-2 px-2 text-[10px] text-neutral-300 hover:border-white min-h-[54px]"
+            className="flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border border-neutral-800 py-2 px-2 text-[10px] text-neutral-300 hover:border-white min-h-[54px] disabled:opacity-40"
           >
             <MessageSquare className="h-4 w-4" />
             <span>TTS</span>
@@ -701,8 +871,9 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
 
           <button
             type="button"
+            disabled={authStatus !== 'authorized'}
             onClick={() => sendCommand('siren')}
-            className="flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border border-neutral-800 py-2 px-2 text-[10px] text-neutral-300 hover:border-white min-h-[54px]"
+            className="flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border border-neutral-800 py-2 px-2 text-[10px] text-neutral-300 hover:border-white min-h-[54px] disabled:opacity-40"
           >
             <Volume2 className="h-4 w-4" />
             <span>SIREN</span>
@@ -710,8 +881,9 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
 
           <button
             type="button"
+            disabled={authStatus !== 'authorized'}
             onClick={takeSnapshot}
-            className="flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border border-neutral-800 py-2 px-2 text-[10px] text-neutral-300 hover:border-white min-h-[54px]"
+            className="flex min-w-[64px] shrink-0 flex-col items-center justify-center gap-1 border border-neutral-800 py-2 px-2 text-[10px] text-neutral-300 hover:border-white min-h-[54px] disabled:opacity-40"
           >
             <Camera className="h-4 w-4" />
             <span>SNAP</span>

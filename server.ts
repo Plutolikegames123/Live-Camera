@@ -27,17 +27,26 @@ interface CameraTelemetry {
   fps: number;
   kbps: number;
   lastLog: number;
+  deviceName?: string;
+  address?: string | null;
+  lat?: number | null;
+  lng?: number | null;
 }
 
 interface ViewerClient {
   id: string;
+  label: string;
   ws: WebSocket;
   joinedAt: number;
+  authorized: boolean;
 }
 
 interface CameraRoom {
   roomId: string;
   cameraName: string;
+  address: string | null;
+  lat: number | null;
+  lng: number | null;
   pinHash: Buffer | null;
   cameraWs: WebSocket | null;
   viewers: Map<string, ViewerClient>;
@@ -56,6 +65,7 @@ interface ClientMeta {
 
 const rooms = new Map<string, CameraRoom>();
 const clientMeta = new WeakMap<WebSocket, ClientMeta>();
+const geocodeCache = new Map<string, {address: string; ts: number}>();
 
 const ROOM_ID_RE = /^[A-Z0-9_-]{3,24}$/;
 
@@ -93,12 +103,35 @@ function safeSend(ws: WebSocket | null | undefined, data: unknown): boolean {
   }
 }
 
+function sanitizeAddress(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/[\r\n\t]/g, ' ');
+  return trimmed.length > 0 ? trimmed.slice(0, 180) : null;
+}
+
+function parseCoord(raw: unknown, min: number, max: number): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+  if (raw < min || raw > max) return null;
+  return Number(raw.toFixed(6));
+}
+
+function authorizedViewerCount(room: CameraRoom): number {
+  let count = 0;
+  for (const v of room.viewers.values()) {
+    if (v.authorized) count++;
+  }
+  return count;
+}
+
 function getOrCreateRoom(roomId: string): CameraRoom {
   let room = rooms.get(roomId);
   if (!room) {
     room = {
       roomId,
       cameraName: roomId,
+      address: null,
+      lat: null,
+      lng: null,
       pinHash: null,
       cameraWs: null,
       viewers: new Map(),
@@ -113,6 +146,10 @@ function getOrCreateRoom(roomId: string): CameraRoom {
         fps: 0,
         kbps: 0,
         lastLog: Date.now(),
+        deviceName: roomId,
+        address: null,
+        lat: null,
+        lng: null,
       },
       lastSnapshot: null,
       lastSnapshotAt: 0,
@@ -134,18 +171,20 @@ function cleanupClientFromRoom(ws: WebSocket) {
     room.telemetry.kbps = 0;
     room.telemetry.fps = 0;
     for (const viewer of room.viewers.values()) {
-      safeSend(viewer.ws, {
-        type: 'camera:offline',
-        roomId: room.roomId,
-        ts: Date.now(),
-      });
+      if (viewer.authorized) {
+        safeSend(viewer.ws, {
+          type: 'camera:offline',
+          roomId: room.roomId,
+          ts: Date.now(),
+        });
+      }
     }
   } else if (meta.role === 'viewer') {
     if (room.viewers.delete(meta.clientId)) {
       safeSend(room.cameraWs, {
         type: 'viewer:left',
         viewerId: meta.clientId,
-        viewerCount: room.viewers.size,
+        viewerCount: authorizedViewerCount(room),
       });
     }
   }
@@ -307,6 +346,49 @@ async function startServer() {
     }
   });
 
+  app.get('/api/geocode', async (req, res) => {
+    const latNum = Number(req.query.lat);
+    const lngNum = Number(req.query.lng);
+    const lat = parseCoord(latNum, -90, 90);
+    const lng = parseCoord(lngNum, -180, 180);
+    if (lat === null || lng === null) {
+      res.status(400).json({error: 'Invalid coordinates'});
+      return;
+    }
+
+    const cacheKey = `${lat.toFixed(3)},${lng.toFixed(3)}`;
+    const cached = geocodeCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 3600_000) {
+      res.json({address: cached.address, lat, lng});
+      return;
+    }
+
+    try {
+      const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(String(lat))}&lon=${encodeURIComponent(String(lng))}&zoom=16`;
+      const upstream = await fetch(url, {
+        headers: {
+          'User-Agent': 'MonoCam-CCTV/1.0',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!upstream.ok) {
+        res.json({address: `${lat.toFixed(5)}, ${lng.toFixed(5)}`, lat, lng, fallback: true});
+        return;
+      }
+      const data = (await upstream.json()) as {display_name?: string};
+      const address =
+        sanitizeAddress(data.display_name) || `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+      if (geocodeCache.size > 500) {
+        geocodeCache.clear();
+      }
+      geocodeCache.set(cacheKey, {address, ts: Date.now()});
+      res.json({address, lat, lng});
+    } catch {
+      res.json({address: `${lat.toFixed(5)}, ${lng.toFixed(5)}`, lat, lng, fallback: true});
+    }
+  });
+
   app.get('/api/rooms/:roomId/status', (req, res) => {
     const roomId = normalizeRoomId(req.params.roomId);
     if (!roomId) {
@@ -326,14 +408,17 @@ async function startServer() {
       });
       return;
     }
+    // Only expose non-location summary on unauthenticated HTTP status polling;
+    // full address/GPS location is delivered after Camera authorizes the Viewer.
+    const {address: _addr, lat: _lat, lng: _lng, ...publicTelemetry} = room.telemetry;
     res.json({
       roomId: room.roomId,
       online: Boolean(room.cameraWs && room.cameraWs.readyState === WebSocket.OPEN),
       cameraName: room.cameraName,
       requiresPin: Boolean(room.pinHash),
-      telemetry: room.telemetry,
+      telemetry: publicTelemetry,
       lastSnapshot: room.lastSnapshot,
-      viewerCount: room.viewers.size,
+      viewerCount: authorizedViewerCount(room),
     });
   });
 
@@ -427,6 +512,17 @@ async function startServer() {
         }
         room.cameraWs = ws;
         room.cameraName = sanitizeName(msg.name, roomId);
+        const regAddr = sanitizeAddress(msg.address);
+        const regLat = parseCoord(msg.lat, -90, 90);
+        const regLng = parseCoord(msg.lng, -180, 180);
+        if (regAddr !== null) room.address = regAddr;
+        if (regLat !== null) room.lat = regLat;
+        if (regLng !== null) room.lng = regLng;
+        room.telemetry.deviceName = room.cameraName;
+        room.telemetry.address = room.address;
+        room.telemetry.lat = room.lat;
+        room.telemetry.lng = room.lng;
+
         const pin = typeof msg.pin === 'string' ? msg.pin.trim() : '';
         room.pinHash = pin.length > 0 ? hashPin(pin) : null;
         room.telemetry.lastLog = Date.now();
@@ -434,21 +530,49 @@ async function startServer() {
         meta.role = 'camera';
         meta.roomId = roomId;
 
+        const authorizedIds: string[] = [];
+        const pendingRequests: Array<{viewerId: string; viewerLabel: string; requestedAt: number}> = [];
+        for (const v of room.viewers.values()) {
+          if (v.authorized) {
+            authorizedIds.push(v.id);
+          } else {
+            pendingRequests.push({
+              viewerId: v.id,
+              viewerLabel: v.label,
+              requestedAt: v.joinedAt,
+            });
+          }
+        }
+
         safeSend(ws, {
           type: 'camera:registered',
           roomId,
           cameraName: room.cameraName,
-          viewerCount: room.viewers.size,
-          viewers: Array.from(room.viewers.keys()),
+          viewerCount: authorizedIds.length,
+          viewers: authorizedIds,
+          pendingViewers: pendingRequests,
         });
 
         for (const viewer of room.viewers.values()) {
-          safeSend(viewer.ws, {
-            type: 'camera:online',
-            roomId,
-            cameraName: room.cameraName,
-            telemetry: room.telemetry,
-          });
+          if (viewer.authorized) {
+            safeSend(viewer.ws, {
+              type: 'camera:online',
+              roomId,
+              cameraName: room.cameraName,
+              address: room.address,
+              lat: room.lat,
+              lng: room.lng,
+              telemetry: room.telemetry,
+            });
+          } else {
+            safeSend(viewer.ws, {
+              type: 'viewer:pending',
+              roomId,
+              viewerId: viewer.id,
+              cameraOnline: true,
+              cameraName: room.cameraName,
+            });
+          }
         }
         return;
       }
@@ -464,29 +588,57 @@ async function startServer() {
         }
         meta.role = 'viewer';
         meta.roomId = roomId;
+        const existingViewer = room.viewers.get(meta.clientId);
+        const alreadyAuthorized = Boolean(existingViewer?.authorized);
+        const viewerLabel = sanitizeName(msg.viewerLabel, 'Viewer Device');
+
         room.viewers.set(meta.clientId, {
           id: meta.clientId,
+          label: viewerLabel,
           ws,
           joinedAt: Date.now(),
+          authorized: alreadyAuthorized,
         });
 
         const cameraOnline = Boolean(room.cameraWs && room.cameraWs.readyState === WebSocket.OPEN);
-        safeSend(ws, {
-          type: 'viewer:joined',
-          roomId,
-          viewerId: meta.clientId,
-          cameraOnline,
-          cameraName: room.cameraName,
-          telemetry: room.telemetry,
-          lastSnapshot: room.lastSnapshot,
-        });
 
-        if (cameraOnline) {
-          safeSend(room.cameraWs, {
-            type: 'viewer:joined',
+        if (alreadyAuthorized) {
+          safeSend(ws, {
+            type: 'viewer:authorized',
+            roomId,
             viewerId: meta.clientId,
-            viewerCount: room.viewers.size,
+            cameraOnline,
+            cameraName: room.cameraName,
+            address: room.address,
+            lat: room.lat,
+            lng: room.lng,
+            telemetry: room.telemetry,
+            lastSnapshot: room.lastSnapshot,
           });
+          if (cameraOnline) {
+            safeSend(room.cameraWs, {
+              type: 'viewer:joined',
+              viewerId: meta.clientId,
+              viewerCount: authorizedViewerCount(room),
+            });
+          }
+        } else {
+          safeSend(ws, {
+            type: 'viewer:pending',
+            roomId,
+            viewerId: meta.clientId,
+            cameraOnline,
+            cameraName: room.cameraName,
+          });
+          if (cameraOnline) {
+            safeSend(room.cameraWs, {
+              type: 'viewer:authorize_request',
+              roomId,
+              viewerId: meta.clientId,
+              viewerLabel,
+              requestedAt: Date.now(),
+            });
+          }
         }
         return;
       }
@@ -501,9 +653,60 @@ async function startServer() {
       const room = rooms.get(roomId);
       if (!room) return;
 
+      if (msg.type === 'camera:authorize' && meta.role === 'camera' && room.cameraWs === ws) {
+        const targetId = typeof msg.viewerId === 'string' ? msg.viewerId : '';
+        const targetViewer = room.viewers.get(targetId);
+        if (!targetViewer) return;
+
+        const approved = Boolean(msg.approved);
+        if (approved) {
+          targetViewer.authorized = true;
+          safeSend(targetViewer.ws, {
+            type: 'viewer:authorized',
+            roomId,
+            viewerId: targetId,
+            cameraOnline: true,
+            cameraName: room.cameraName,
+            address: room.address,
+            lat: room.lat,
+            lng: room.lng,
+            telemetry: room.telemetry,
+            lastSnapshot: room.lastSnapshot,
+          });
+          safeSend(room.cameraWs, {
+            type: 'viewer:joined',
+            viewerId: targetId,
+            viewerCount: authorizedViewerCount(room),
+          });
+        } else {
+          room.viewers.delete(targetId);
+          const targetMeta = clientMeta.get(targetViewer.ws);
+          if (targetMeta) {
+            targetMeta.roomId = null;
+            targetMeta.role = null;
+          }
+          safeSend(targetViewer.ws, {
+            type: 'viewer:denied',
+            roomId,
+            reason: 'Access denied by camera phone.',
+          });
+        }
+        return;
+      }
+
       if (msg.type === 'camera:telemetry' && meta.role === 'camera' && room.cameraWs === ws) {
         const t = msg.telemetry as Partial<CameraTelemetry> | undefined;
         if (t && typeof t === 'object') {
+          const nextName = t.deviceName ? sanitizeName(t.deviceName, room.cameraName) : room.cameraName;
+          const nextAddr = t.address !== undefined ? sanitizeAddress(t.address) : room.address;
+          const nextLat = t.lat !== undefined ? parseCoord(t.lat, -90, 90) : room.lat;
+          const nextLng = t.lng !== undefined ? parseCoord(t.lng, -180, 180) : room.lng;
+
+          room.cameraName = nextName;
+          room.address = nextAddr;
+          room.lat = nextLat;
+          room.lng = nextLng;
+
           room.telemetry = {
             battery: typeof t.battery === 'number' ? t.battery : room.telemetry.battery,
             charging: typeof t.charging === 'boolean' ? t.charging : room.telemetry.charging,
@@ -515,12 +718,20 @@ async function startServer() {
             fps: typeof t.fps === 'number' ? t.fps : room.telemetry.fps,
             kbps: typeof t.kbps === 'number' ? t.kbps : room.telemetry.kbps,
             lastLog: Date.now(),
+            deviceName: nextName,
+            address: nextAddr,
+            lat: nextLat,
+            lng: nextLng,
           };
           for (const viewer of room.viewers.values()) {
+            if (!viewer.authorized) continue;
             safeSend(viewer.ws, {
               type: 'room:telemetry',
               roomId,
               cameraName: room.cameraName,
+              address: room.address,
+              lat: room.lat,
+              lng: room.lng,
               telemetry: room.telemetry,
             });
           }
@@ -549,6 +760,7 @@ async function startServer() {
         });
 
         for (const viewer of room.viewers.values()) {
+          if (!viewer.authorized) continue;
           // Drop frames for congested <100kbps sockets so live video never lags or buffers
           if (viewer.ws.readyState === WebSocket.OPEN && viewer.ws.bufferedAmount < VIEWER_BACKPRESSURE_LIMIT) {
             try {
@@ -572,6 +784,7 @@ async function startServer() {
             mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : 'audio/webm',
           });
           for (const viewer of room.viewers.values()) {
+            if (!viewer.authorized) continue;
             if (viewer.ws.readyState === WebSocket.OPEN && viewer.ws.bufferedAmount < VIEWER_BACKPRESSURE_LIMIT) {
               try {
                 viewer.ws.send(payload);
@@ -580,7 +793,9 @@ async function startServer() {
               }
             }
           }
-        } else if (meta.role === 'viewer' && room.viewers.has(meta.clientId)) {
+        } else if (meta.role === 'viewer') {
+          const viewer = room.viewers.get(meta.clientId);
+          if (!viewer || !viewer.authorized) return;
           safeSend(room.cameraWs, {
             type: 'relay:audio',
             roomId,
@@ -593,7 +808,9 @@ async function startServer() {
         return;
       }
 
-      if (msg.type === 'viewer:command' && meta.role === 'viewer' && room.viewers.has(meta.clientId)) {
+      if (msg.type === 'viewer:command' && meta.role === 'viewer') {
+        const viewer = room.viewers.get(meta.clientId);
+        if (!viewer || !viewer.authorized) return;
         safeSend(room.cameraWs, {
           type: 'viewer:command',
           roomId,
@@ -607,7 +824,7 @@ async function startServer() {
       if (msg.type === 'rtc:offer' || msg.type === 'rtc:answer' || msg.type === 'rtc:ice') {
         if (meta.role === 'camera' && room.cameraWs === ws && typeof msg.targetId === 'string') {
           const targetViewer = room.viewers.get(msg.targetId);
-          if (targetViewer) {
+          if (targetViewer && targetViewer.authorized) {
             safeSend(targetViewer.ws, {
               type: msg.type,
               roomId,
@@ -615,7 +832,9 @@ async function startServer() {
               payload: msg.payload,
             });
           }
-        } else if (meta.role === 'viewer' && room.viewers.has(meta.clientId)) {
+        } else if (meta.role === 'viewer') {
+          const viewer = room.viewers.get(meta.clientId);
+          if (!viewer || !viewer.authorized) return;
           safeSend(room.cameraWs, {
             type: msg.type,
             roomId,

@@ -1,8 +1,7 @@
 import React, {useCallback, useEffect, useState} from 'react';
-import {Bluetooth, Camera, HardDrive, Monitor, QrCode} from 'lucide-react';
+import {Bluetooth, Camera, HardDrive, Monitor, QrCode, WifiOff} from 'lucide-react';
 import {BleConnectionState} from './lib/bluetooth';
 import {loadSavedCameras, saveCamerasList} from './lib/localStore';
-import {getOrCreatePhone3DigitId} from './lib/storageManager';
 import {CameraTelemetry, SavedCameraDevice} from './types/cctv';
 import {BluetoothPanel} from './components/BluetoothPanel';
 import {CameraBroadcaster} from './components/CameraBroadcaster';
@@ -18,10 +17,12 @@ type ViewerTab = 'devices' | 'bluetooth' | 'recordings';
 export default function App() {
   const [role, setRole] = useState<AppRole>('select');
   const [viewerTab, setViewerTab] = useState<ViewerTab>('devices');
-  const [phoneId] = useState<string>(() => getOrCreatePhone3DigitId());
   const [devices, setDevices] = useState<SavedCameraDevice[]>(() => loadSavedCameras());
   const [showQrScanner, setShowQrScanner] = useState(false);
   const [recordingsRefresh, setRecordingsRefresh] = useState(0);
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
 
   const [viewerSession, setViewerSession] = useState<
     | {mode: 'internet'; device: SavedCameraDevice}
@@ -30,9 +31,20 @@ export default function App() {
     | null
   >(null);
 
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
   const addAndWatchCamera = useCallback((roomId: string, name?: string) => {
     const cleanId = roomId.trim().toUpperCase();
-    const label = name?.trim() || `PHONE-${cleanId}`;
+    const label = name?.trim() || `Camera ${cleanId}`;
     const newDev: SavedCameraDevice = {
       roomId: cleanId,
       name: label,
@@ -41,9 +53,7 @@ export default function App() {
     };
     setDevices((prev) => {
       const existing = prev.find((d) => d.roomId === cleanId);
-      const nextList = existing
-        ? prev
-        : [newDev, ...prev];
+      const nextList = existing ? prev : [newDev, ...prev];
       saveCamerasList(nextList);
       return nextList;
     });
@@ -52,7 +62,7 @@ export default function App() {
     setViewerSession({mode: 'internet', device: newDev});
   }, []);
 
-  // Handle ?watch=482 or ?pair=482 or ?mode=camera links
+  // Handle ?watch=482, ?pair=482, ?mode=camera, or ?mode=viewer links
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const watchId = (params.get('watch') || params.get('pair'))?.trim().toUpperCase();
@@ -63,10 +73,14 @@ export default function App() {
       setRole('camera');
       return;
     }
+    if (mode === 'viewer') {
+      setRole('viewer');
+      return;
+    }
 
     if (watchId && watchId.length >= 3) {
       addAndWatchCamera(watchId, watchName);
-      window.history.replaceState({}, '', '/');
+      window.history.replaceState({}, '', './');
     }
   }, [addAndWatchCamera]);
 
@@ -78,9 +92,30 @@ export default function App() {
     });
   };
 
+  const handleUpdateCameraMetadata = useCallback(
+    (roomId: string, meta: {name?: string; address?: string | null; lat?: number | null; lng?: number | null}) => {
+      setDevices((prev) => {
+        const next = prev.map((d) =>
+          d.roomId === roomId
+            ? {
+                ...d,
+                name: meta.name || d.name,
+                address: meta.address !== undefined ? meta.address : d.address,
+                lat: meta.lat !== undefined ? meta.lat : d.lat,
+                lng: meta.lng !== undefined ? meta.lng : d.lng,
+              }
+            : d
+        );
+        saveCamerasList(next);
+        return next;
+      });
+    },
+    []
+  );
+
   const refreshStatuses = useCallback(async () => {
     const current = loadSavedCameras();
-    if (current.length === 0) return;
+    if (current.length === 0 || !navigator.onLine) return;
 
     const updated = await Promise.all(
       current.map(async (dev) => {
@@ -143,16 +178,13 @@ export default function App() {
     };
   };
 
-  // Initial 2-Option Start Screen (Viewer or Camera, no sign in)
+  // Initial 2-Option Start Screen (Camera or Viewer — NO Viewer ID shown, NO sign-in shown)
   if (role === 'select') {
     return (
       <div className="min-h-screen bg-black text-white flex flex-col">
         <header className="flex items-center justify-between border-b border-neutral-800 px-4 py-3">
           <div className="text-base font-bold tracking-tight">MonoCam</div>
-          <div className="flex items-center gap-3">
-            <span className="font-mono text-xs text-neutral-400">THIS PHONE ID: {phoneId}</span>
-            <PWAInstallButton />
-          </div>
+          <PWAInstallButton label="Download App" />
         </header>
 
         <main className="flex flex-1 flex-col items-center justify-center p-6">
@@ -160,23 +192,9 @@ export default function App() {
             <div className="text-center">
               <h1 className="text-xl font-bold">Choose Mode</h1>
               <p className="mt-1 text-xs text-neutral-400">
-                No sign-in needed. Pick whether this phone acts as the Camera or the Viewer.
+                Pick Camera for the recording phone, or Viewer to monitor live.
               </p>
             </div>
-
-            <button
-              type="button"
-              onClick={() => setRole('viewer')}
-              className="flex w-full items-center justify-between border-2 border-white bg-white p-5 text-left text-black hover:bg-neutral-200 min-h-[88px]"
-            >
-              <div>
-                <div className="text-lg font-bold">VIEWER</div>
-                <div className="mt-0.5 text-xs text-neutral-700">
-                  Scan camera QR codes &amp; watch live (online or Bluetooth)
-                </div>
-              </div>
-              <Monitor className="h-8 w-8 shrink-0" />
-            </button>
 
             <button
               type="button"
@@ -186,10 +204,24 @@ export default function App() {
               <div>
                 <div className="text-lg font-bold">CAMERA</div>
                 <div className="mt-0.5 text-xs text-neutral-400">
-                  Show QR (ID: {phoneId}) &amp; auto-record hourly to SD / Internal / Cloud
+                  Show QR &amp; 3-digit ID, authorize viewer, screen-off recording
                 </div>
               </div>
               <Camera className="h-8 w-8 shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setRole('viewer')}
+              className="flex w-full items-center justify-between border-2 border-white bg-white p-5 text-left text-black hover:bg-neutral-200 min-h-[88px]"
+            >
+              <div>
+                <div className="text-lg font-bold">VIEWER</div>
+                <div className="mt-0.5 text-xs text-neutral-700">
+                  Scan QR or enter Camera ID · live controls &amp; offline BT/Hotspot
+                </div>
+              </div>
+              <Monitor className="h-8 w-8 shrink-0" />
             </button>
           </div>
         </main>
@@ -202,10 +234,10 @@ export default function App() {
     return <CameraBroadcaster onClose={() => setRole('select')} />;
   }
 
-  // Viewer Mode
+  // Viewer Mode (No Viewer ID; has Download Viewer App, QR/ID connect, offline BT/Hotspot, & all controls)
   return (
     <div className="min-h-screen bg-black text-white flex flex-col">
-      <header className="sticky top-0 z-20 flex items-center justify-between gap-4 border-b border-neutral-800 bg-black px-4 py-3">
+      <header className="sticky top-0 z-20 flex items-center justify-between gap-3 border-b border-neutral-800 bg-black px-4 py-3">
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -234,7 +266,7 @@ export default function App() {
               viewerTab === 'bluetooth' ? 'border-b border-white text-white font-semibold' : 'hover:text-white'
             }`}
           >
-            Bluetooth
+            Offline BT / Hotspot
           </button>
           <button
             type="button"
@@ -265,6 +297,25 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {/* Download Viewer App + Offline Banner */}
+      <div className="border-b border-neutral-900 bg-neutral-950 px-4 py-2">
+        <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-neutral-400">
+            {isOnline
+              ? 'Install Viewer App for offline Bluetooth / Hotspot viewing:'
+              : 'Offline Mode — use Bluetooth / Hotspot tab to connect locally.'}
+          </span>
+          <PWAInstallButton label="Download Viewer App" />
+        </div>
+      </div>
+
+      {!isOnline && (
+        <div className="border-b border-white bg-white px-4 py-1.5 text-center text-xs font-semibold text-black">
+          <WifiOff className="inline h-3.5 w-3.5 mr-1.5" />
+          No Internet — Use &ldquo;Offline BT / Hotspot&rdquo; to view nearby cameras
+        </div>
+      )}
 
       <main className="flex-1 pb-20 sm:pb-6">
         {viewerTab === 'devices' && (
@@ -320,7 +371,7 @@ export default function App() {
           }`}
         >
           <Bluetooth className="h-4 w-4 mb-0.5" />
-          <span>Bluetooth</span>
+          <span>Offline BT</span>
         </button>
 
         <button
@@ -352,6 +403,12 @@ export default function App() {
           mode="internet"
           roomId={viewerSession.device.roomId}
           cameraName={viewerSession.device.name}
+          initialAddress={viewerSession.device.address}
+          initialLat={viewerSession.device.lat}
+          initialLng={viewerSession.device.lng}
+          onCameraMetadata={(meta) =>
+            handleUpdateCameraMetadata(viewerSession.device.roomId, meta)
+          }
           onRecordingSaved={() => setRecordingsRefresh((c) => c + 1)}
           onClose={() => {
             setViewerSession(null);
@@ -363,7 +420,7 @@ export default function App() {
       {viewerSession?.mode === 'bluetooth_pan' && (
         <LiveViewer
           mode="bluetooth_pan"
-          roomId="BT-PAN"
+          roomId="OFFLINE"
           cameraName={viewerSession.name}
           externalStream={viewerSession.stream}
           onRecordingSaved={() => setRecordingsRefresh((c) => c + 1)}

@@ -1,5 +1,5 @@
 import React, {useRef, useState} from 'react';
-import {Bluetooth, Copy, Play, RefreshCw} from 'lucide-react';
+import {Bluetooth, Copy, Play, QrCode, RefreshCw} from 'lucide-react';
 import {
   BleConnectionState,
   connectBleCamera,
@@ -10,6 +10,8 @@ import {
   encodeOfflineBundle,
   waitForIceGathering,
 } from '../lib/webrtc';
+import {QrCodeBox} from './QrCodeBox';
+import {QrScannerModal} from './QrScannerModal';
 
 interface BluetoothPanelProps {
   onOpenBleViewer: (
@@ -28,10 +30,10 @@ export const BluetoothPanel: React.FC<BluetoothPanelProps> = ({
   const [bleStatus, setBleStatus] = useState<string>('Ready to scan nearby BLE cameras');
   const [bleConnecting, setBleConnecting] = useState(false);
 
-  // Offline Bluetooth Tethering PAN Viewer flow
   const [offerInput, setOfferInput] = useState('');
   const [answerCode, setAnswerCode] = useState('');
   const [panStatus, setPanStatus] = useState('Idle (No internet required)');
+  const [showOfferScanner, setShowOfferScanner] = useState(false);
   const panPcRef = useRef<RTCPeerConnection | null>(null);
 
   const latestFrameRef = useRef<string | null>(null);
@@ -78,15 +80,15 @@ export const BluetoothPanel: React.FC<BluetoothPanelProps> = ({
     }
   };
 
-  const handleAcceptCameraOffer = async () => {
-    const bundle = decodeOfflineBundle(offerInput);
+  const handleAcceptCameraOffer = async (codeOverride?: string) => {
+    const bundle = decodeOfflineBundle(codeOverride ?? offerInput);
     if (!bundle || bundle.t !== 'offer') {
-      setPanStatus('Invalid Camera Offer code. Paste the full MC1:... code from Camera Mode.');
+      setPanStatus('Invalid Camera Offer QR/code. Scan or paste the MC1:... offer from Camera Mode.');
       return;
     }
 
     try {
-      setPanStatus('Creating offline answer...');
+      setPanStatus('Creating offline Answer QR...');
       panPcRef.current?.close();
       const pc = new RTCPeerConnection({iceServers: []});
       panPcRef.current = pc;
@@ -95,7 +97,7 @@ export const BluetoothPanel: React.FC<BluetoothPanelProps> = ({
         const stream = ev.streams[0] || new MediaStream([ev.track]);
         if (ev.track.kind === 'video') {
           setPanStatus('Offline stream active');
-          onOpenOfflinePanViewer(stream, bundle.name || 'Bluetooth PAN Camera');
+          onOpenOfflinePanViewer(stream, bundle.name || 'Offline Camera');
         }
       };
 
@@ -115,7 +117,7 @@ export const BluetoothPanel: React.FC<BluetoothPanelProps> = ({
           sdp: pc.localDescription.sdp,
         });
         setAnswerCode(code);
-        setPanStatus('Answer ready! Paste this back into the Camera phone.');
+        setPanStatus('Answer QR ready! Scan this on the Camera phone.');
       }
     } catch (err) {
       setPanStatus(err instanceof Error ? err.message : 'Failed to create offline answer');
@@ -127,9 +129,9 @@ export const BluetoothPanel: React.FC<BluetoothPanelProps> = ({
   return (
     <div className="mx-auto max-w-4xl space-y-6 p-4">
       <div className="border-b border-neutral-800 pb-3">
-        <h2 className="text-lg font-bold">Bluetooth & Offline Viewing</h2>
+        <h2 className="text-lg font-bold">Offline Bluetooth &amp; Hotspot Viewing</h2>
         <p className="mt-1 text-xs text-neutral-400">
-          View live CCTV footage completely offline via Web Bluetooth BLE devices or phone-to-phone Bluetooth Tethering.
+          When both the Camera App and Viewer App are installed offline, connect via Bluetooth Tethering or Hotspot with zero internet.
         </p>
       </div>
 
@@ -147,7 +149,7 @@ export const BluetoothPanel: React.FC<BluetoothPanelProps> = ({
           <div className="mt-3 border border-neutral-800 bg-neutral-950 p-2.5 text-xs font-mono text-neutral-300">
             {bleSupported
               ? bleStatus
-              : 'Web Bluetooth API not available in this browser. Use Chrome on Android/Desktop, or use Method 2 below.'}
+              : 'Web Bluetooth API not available in this browser. Use Method 2 (Hotspot / BT Tethering) right beside this.'}
           </div>
 
           <button
@@ -161,14 +163,14 @@ export const BluetoothPanel: React.FC<BluetoothPanelProps> = ({
           </button>
         </section>
 
-        {/* Option 2: Phone-to-Phone Offline Bluetooth Tethering PAN */}
+        {/* Option 2: Phone-to-Phone Offline Hotspot / Bluetooth Tethering via QR */}
         <section className="border border-neutral-700 bg-black p-4">
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold">2. Phone-to-Phone Bluetooth Tethering</h3>
+            <h3 className="text-sm font-bold">2. Offline Hotspot / Bluetooth Tethering</h3>
             <Play className="h-4 w-4 text-neutral-400" />
           </div>
           <p className="mt-2 text-xs text-neutral-400 leading-relaxed">
-            Works between any two phones with zero internet: turn on Bluetooth Tethering between the two phones, generate an Offer in Camera Mode, and paste it here.
+            Turn on Hotspot or Bluetooth Tethering between the two phones, tap &ldquo;Offline BT / Hotspot&rdquo; on Camera, and scan its Offer QR below.
           </p>
 
           <div className="mt-3 border border-neutral-800 bg-neutral-950 p-2 text-xs font-mono text-neutral-300">
@@ -176,32 +178,35 @@ export const BluetoothPanel: React.FC<BluetoothPanelProps> = ({
           </div>
 
           <div className="mt-3 space-y-2">
-            <label className="block text-xs text-neutral-400">Paste Camera Offer Code</label>
+            <button
+              type="button"
+              onClick={() => setShowOfferScanner(true)}
+              className="inline-flex w-full items-center justify-center gap-2 border border-white bg-white py-2.5 text-xs font-bold text-black hover:bg-neutral-200 min-h-[44px]"
+            >
+              <QrCode className="h-4 w-4" />
+              1. Scan Camera Offer QR
+            </button>
+
             <textarea
               value={offerInput}
               onChange={(e) => setOfferInput(e.target.value)}
-              rows={3}
-              placeholder="MC1:..."
+              rows={2}
+              placeholder="Or paste MC1:... offer from Camera"
               className="w-full border border-neutral-700 bg-black p-2 font-mono text-[11px] text-white focus:border-white focus:outline-none"
             />
             <button
               type="button"
-              onClick={handleAcceptCameraOffer}
-              className="w-full border border-white bg-white py-2.5 text-xs font-semibold text-black hover:bg-neutral-200 min-h-[44px]"
+              onClick={() => void handleAcceptCameraOffer()}
+              className="w-full border border-neutral-600 bg-black py-2 text-xs font-semibold text-white hover:border-white min-h-[40px]"
             >
-              Generate Viewer Answer Code
+              Generate Answer QR
             </button>
           </div>
 
           {answerCode && (
-            <div className="mt-3 space-y-2">
-              <label className="block text-xs text-neutral-400">Copy &amp; paste this Answer into Camera phone</label>
-              <textarea
-                readOnly
-                value={answerCode}
-                rows={3}
-                className="w-full border border-neutral-700 bg-neutral-950 p-2 font-mono text-[11px] text-white"
-              />
+            <div className="mt-3 flex flex-col items-center space-y-2 border border-neutral-800 p-3">
+              <div className="text-[11px] text-neutral-400">2. Scan this Answer QR on Camera Phone:</div>
+              <QrCodeBox value={answerCode} size={184} />
               <button
                 type="button"
                 onClick={() => navigator.clipboard.writeText(answerCode)}
@@ -214,6 +219,20 @@ export const BluetoothPanel: React.FC<BluetoothPanelProps> = ({
           )}
         </section>
       </div>
+
+      {showOfferScanner && (
+        <QrScannerModal
+          rawMode
+          title="Scan Camera Offline Offer QR"
+          subtitle="Point at the Offer QR code shown on the Camera phone."
+          onDetected={(code) => {
+            setShowOfferScanner(false);
+            setOfferInput(code);
+            void handleAcceptCameraOffer(code);
+          }}
+          onClose={() => setShowOfferScanner(false)}
+        />
+      )}
     </div>
   );
 };

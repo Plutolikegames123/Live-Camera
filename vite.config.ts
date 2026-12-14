@@ -24,6 +24,22 @@ export default defineConfig(() => {
           display: 'standalone',
           start_url: './',
           scope: './',
+          shortcuts: [
+            {
+              name: 'Camera App',
+              short_name: 'Camera',
+              description: 'Run phone as CCTV Camera with QR ID and Screen-Off mode',
+              url: './?mode=camera',
+              icons: [{src: './pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+            {
+              name: 'Viewer App',
+              short_name: 'Viewer',
+              description: 'Watch live CCTV footage online or offline via Bluetooth/Hotspot',
+              url: './?mode=viewer',
+              icons: [{src: './pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+          ],
           icons: [
             {
               src: './pwa-192x192.png',

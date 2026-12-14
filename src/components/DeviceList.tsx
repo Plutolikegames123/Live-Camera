@@ -1,5 +1,5 @@
 import React, {useEffect, useState} from 'react';
-import {Battery, Play, QrCode, RefreshCw, Trash2, Wifi, WifiOff} from 'lucide-react';
+import {Battery, MapPin, Play, QrCode, RefreshCw, Trash2, Wifi, WifiOff} from 'lucide-react';
 import {SavedCameraDevice} from '../types/cctv';
 
 interface DeviceListProps {
@@ -31,19 +31,19 @@ export const DeviceList: React.FC<DeviceListProps> = ({
     e.preventDefault();
     const cleaned = roomInput.trim().toUpperCase();
     if (cleaned.length < 3) return;
-    onAddDevice(cleaned, `PHONE-${cleaned}`);
+    onAddDevice(cleaned, `Camera ${cleaned}`);
     setRoomInput('');
   };
 
   return (
     <div className="mx-auto max-w-4xl space-y-5 p-4">
-      {/* Primary Scan QR & 3-Digit Connect Bar */}
+      {/* Type 3-Digit Camera ID OR Scan Camera QR */}
       <div className="border border-white bg-black p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-lg font-bold">Monitor Cameras</h1>
+            <h1 className="text-lg font-bold">Connect to Camera Phone</h1>
             <p className="text-xs text-neutral-400">
-              Scan a camera phone&apos;s QR code or enter its 3-digit ID to watch live.
+              Scan the Camera phone&apos;s QR code or type its 3-digit ID below.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -73,14 +73,14 @@ export const DeviceList: React.FC<DeviceListProps> = ({
             maxLength={12}
             value={roomInput}
             onChange={(e) => setRoomInput(e.target.value.toUpperCase())}
-            placeholder="Enter 3-digit Phone ID (e.g. 482)"
+            placeholder="Type 3-digit Camera ID (e.g. 482)"
             className="flex-1 border border-neutral-600 bg-black px-3 py-2 font-mono text-sm tracking-widest text-white focus:border-white focus:outline-none"
           />
           <button
             type="submit"
-            className="border border-neutral-500 bg-black px-4 py-2 text-xs font-semibold text-white hover:border-white min-h-[44px]"
+            className="border border-white bg-black px-4 py-2 text-xs font-semibold text-white hover:bg-white hover:text-black min-h-[44px]"
           >
-            Add &amp; Watch
+            Connect
           </button>
         </form>
       </div>
@@ -89,18 +89,18 @@ export const DeviceList: React.FC<DeviceListProps> = ({
       {devices.length === 0 ? (
         <div className="border border-neutral-800 p-8 text-center">
           <QrCode className="mx-auto h-8 w-8 text-neutral-500" />
-          <div className="mt-2 text-sm font-semibold">No cameras scanned yet</div>
+          <div className="mt-2 text-sm font-semibold">No cameras added yet</div>
           <p className="mt-1 text-xs text-neutral-400">
-            Open &ldquo;Camera&rdquo; mode on your old phone, then click &ldquo;Scan Camera QR&rdquo; above to add and monitor it.
+            Open &ldquo;Camera&rdquo; on your camera phone, then scan its QR code or enter its 3-digit ID above.
           </p>
         </div>
       ) : (
         <div className="grid gap-4 sm:grid-cols-2">
           {devices.map((dev) => {
             const bat = dev.lastTelemetry?.battery ?? null;
-            const lastLog = dev.lastTelemetry?.lastLog
-              ? new Date(dev.lastTelemetry.lastLog).toLocaleString()
-              : 'Waiting for camera...';
+            const addr = dev.address || dev.lastTelemetry?.address || null;
+            const lat = dev.lat ?? dev.lastTelemetry?.lat ?? null;
+            const lng = dev.lng ?? dev.lastTelemetry?.lng ?? null;
 
             return (
               <div key={dev.roomId} className="border border-neutral-700 bg-black">
@@ -145,24 +145,29 @@ export const DeviceList: React.FC<DeviceListProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between p-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-base font-bold">
-                      {dev.name} <span className="font-mono text-xs text-neutral-400">({dev.roomId})</span>
+                <div className="flex items-start justify-between gap-2 p-3">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="truncate text-sm font-bold">
+                      {dev.name} <span className="font-mono text-xs text-neutral-400">(ID: {dev.roomId})</span>
                     </div>
-                    <div className="mt-0.5 text-xs text-neutral-400 tabular-nums">
+                    <div className="text-xs text-neutral-400 tabular-nums">
                       Battery: {bat !== null ? `${bat}%` : '--'}
                     </div>
-                    <div className="mt-0.5 text-[11px] text-neutral-500 tabular-nums">
-                      Log: {lastLog}
-                    </div>
+                    {(addr || (lat !== null && lng !== null)) && (
+                      <div className="flex items-start gap-1 text-[11px] text-neutral-400">
+                        <MapPin className="h-3 w-3 mt-0.5 shrink-0" />
+                        <span className="truncate">
+                          {addr || `${lat?.toFixed(4)}, ${lng?.toFixed(4)}`}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <button
                     type="button"
                     onClick={() => onRemoveDevice(dev.roomId)}
                     aria-label="Remove camera"
-                    className="flex h-10 w-10 items-center justify-center border border-neutral-700 hover:border-white"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center border border-neutral-700 hover:border-white"
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>
