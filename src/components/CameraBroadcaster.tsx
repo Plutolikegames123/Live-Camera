@@ -8,6 +8,7 @@ import {
   Flashlight,
   FolderOpen,
   HardDrive,
+  Loader2,
   Mic,
   MicOff,
   Moon,
@@ -832,7 +833,8 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
             <RefreshCw className="h-3.5 w-3.5" />
             {facingMode === 'environment' ? 'Back Camera' : 'Front Camera'}
           </button>
-          <span className="text-xs font-mono text-neutral-300 tabular-nums">
+          <span className="inline-flex items-center gap-1.5 text-xs font-mono text-neutral-300 tabular-nums">
+            {!wsConnected && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             ID:{phoneId} · {wsConnected ? 'ONLINE' : 'CONNECTING'}
           </span>
         </div>

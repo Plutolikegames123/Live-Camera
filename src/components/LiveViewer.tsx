@@ -5,6 +5,7 @@ import {
   Disc,
   Ear,
   Flashlight,
+  Loader2,
   Maximize2,
   MessageSquare,
   Mic,
@@ -578,9 +579,9 @@ export const LiveViewer: React.FC<LiveViewerProps> = ({
 
         {!currentImageSrc && activeFeed !== 'webrtc' && (
           <div className="flex flex-col items-center justify-center gap-2 p-6 text-center text-xs text-neutral-400">
-            <Camera className="h-8 w-8 text-neutral-500" />
+            <Loader2 className="h-8 w-8 animate-spin text-white" />
             <div className="font-semibold text-white">
-              {cameraOnline ? 'Receiving live stream...' : 'Camera offline or waiting for connection'}
+              {cameraOnline ? 'Receiving live stream...' : 'Waiting for camera connection...'}
             </div>
             <div className="font-mono">Phone ID: {roomId}</div>
           </div>

@@ -1,5 +1,5 @@
 import React, {useEffect, useState} from 'react';
-import {Battery, Play, QrCode, Trash2, Wifi, WifiOff} from 'lucide-react';
+import {Battery, Play, QrCode, RefreshCw, Trash2, Wifi, WifiOff} from 'lucide-react';
 import {SavedCameraDevice} from '../types/cctv';
 
 interface DeviceListProps {
@@ -46,14 +46,24 @@ export const DeviceList: React.FC<DeviceListProps> = ({
               Scan a camera phone&apos;s QR code or enter its 3-digit ID to watch live.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onOpenQrScanner}
-            className="inline-flex items-center gap-2 border border-white bg-white px-4 py-2.5 text-xs font-bold text-black hover:bg-neutral-200 min-h-[44px]"
-          >
-            <QrCode className="h-4 w-4" />
-            Scan Camera QR
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onRefreshStatuses}
+              aria-label="Refresh cameras"
+              className="inline-flex items-center justify-center border border-neutral-600 px-3 py-2.5 text-xs text-white hover:border-white min-h-[44px]"
+            >
+              <RefreshCw className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onOpenQrScanner}
+              className="inline-flex items-center gap-2 border border-white bg-white px-4 py-2.5 text-xs font-bold text-black hover:bg-neutral-200 min-h-[44px]"
+            >
+              <QrCode className="h-4 w-4" />
+              Scan Camera QR
+            </button>
+          </div>
         </div>
 
         <form onSubmit={handleQuickConnect} className="flex gap-2 pt-1">
