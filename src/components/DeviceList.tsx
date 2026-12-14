@@ -1,180 +1,184 @@
-import React, {useEffect, useState} from 'react';
-import {Battery, MapPin, Play, QrCode, RefreshCw, Trash2, Wifi, WifiOff} from 'lucide-react';
+import React, {useState} from 'react';
+import {QrCode} from 'lucide-react';
 import {SavedCameraDevice} from '../types/cctv';
 
+export type ViewerConnectionMode = 'online' | 'wifi' | 'bluetooth';
+
 interface DeviceListProps {
+  connectionMode: ViewerConnectionMode;
+  onChangeConnectionMode: (mode: ViewerConnectionMode) => void;
   devices: SavedCameraDevice[];
-  onAddDevice: (roomId: string, name: string) => void;
-  onRemoveDevice: (roomId: string) => void;
-  onWatchDevice: (device: SavedCameraDevice) => void;
+  onConnectById: (roomId: string) => void;
   onOpenQrScanner: () => void;
-  onRefreshStatuses: () => void;
+  onOpenWifiOffline: () => void;
+  onOpenBluetooth: () => void;
 }
 
 export const DeviceList: React.FC<DeviceListProps> = ({
+  connectionMode,
+  onChangeConnectionMode,
   devices,
-  onAddDevice,
-  onRemoveDevice,
-  onWatchDevice,
+  onConnectById,
   onOpenQrScanner,
-  onRefreshStatuses,
+  onOpenWifiOffline,
+  onOpenBluetooth,
 }) => {
   const [roomInput, setRoomInput] = useState('');
 
-  useEffect(() => {
-    onRefreshStatuses();
-    const id = window.setInterval(onRefreshStatuses, 6000);
-    return () => window.clearInterval(id);
-  }, [onRefreshStatuses]);
-
-  const handleQuickConnect = (e: React.FormEvent) => {
+  const handleConnectSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = roomInput.trim().toUpperCase();
     if (cleaned.length < 3) return;
-    onAddDevice(cleaned, `Camera ${cleaned}`);
-    setRoomInput('');
+    if (connectionMode === 'wifi') {
+      onOpenWifiOffline();
+      return;
+    }
+    if (connectionMode === 'bluetooth') {
+      onOpenBluetooth();
+      return;
+    }
+    onConnectById(cleaned);
   };
 
   return (
-    <div className="mx-auto max-w-4xl space-y-5 p-4">
-      {/* Type 3-Digit Camera ID OR Scan Camera QR */}
-      <div className="border border-white bg-black p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-lg font-bold">Connect to Camera Phone</h1>
-            <p className="text-xs text-neutral-400">
-              Scan the Camera phone&apos;s QR code or type its 3-digit ID below.
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
+    <div className="mx-auto max-w-md space-y-5 p-4">
+      <div className="text-center">
+        <h1 className="text-lg font-bold tracking-widest">CONNECT TO CAMERA</h1>
+      </div>
+
+      {/* CHOOSE CONNECTION */}
+      <div className="border border-neutral-800 bg-black p-4 space-y-2">
+        <div className="text-xs font-bold uppercase tracking-wider text-neutral-400">
+          CHOOSE CONNECTION
+        </div>
+        <div className="grid grid-cols-3 gap-2">
+          <button
+            type="button"
+            onClick={() => onChangeConnectionMode('online')}
+            className={`border py-2.5 px-1 text-[11px] font-bold min-h-[42px] ${
+              connectionMode === 'online'
+                ? 'border-white bg-white text-black'
+                : 'border-neutral-700 text-white hover:border-white'
+            }`}
+          >
+            ONLINE
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeConnectionMode('wifi')}
+            className={`border py-2.5 px-1 text-[11px] font-bold min-h-[42px] ${
+              connectionMode === 'wifi'
+                ? 'border-white bg-white text-black'
+                : 'border-neutral-700 text-white hover:border-white'
+            }`}
+          >
+            WI-FI / HOTSPOT
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeConnectionMode('bluetooth')}
+            className={`border py-2.5 px-1 text-[11px] font-bold min-h-[42px] ${
+              connectionMode === 'bluetooth'
+                ? 'border-white bg-white text-black'
+                : 'border-neutral-700 text-white hover:border-white'
+            }`}
+          >
+            BLUETOOTH
+          </button>
+        </div>
+      </div>
+
+      {connectionMode === 'online' && (
+        <>
+          {/* METHOD 1: ENTER CAMERA ID */}
+          <form onSubmit={handleConnectSubmit} className="border border-white bg-black p-4 space-y-3">
+            <div className="text-xs font-bold uppercase tracking-wider text-neutral-400">
+              METHOD 1: ENTER CAMERA ID
+            </div>
+            <input
+              type="text"
+              inputMode="numeric"
+              maxLength={12}
+              value={roomInput}
+              onChange={(e) => setRoomInput(e.target.value.toUpperCase())}
+              placeholder="ENTER CAMERA ID (e.g. 123456)"
+              className="w-full border border-neutral-600 bg-black px-3 py-3 text-center font-mono text-base tracking-[0.2em] text-white focus:border-white focus:outline-none"
+            />
             <button
-              type="button"
-              onClick={onRefreshStatuses}
-              aria-label="Refresh cameras"
-              className="inline-flex items-center justify-center border border-neutral-600 px-3 py-2.5 text-xs text-white hover:border-white min-h-[44px]"
+              type="submit"
+              className="w-full border border-white bg-white py-3 text-xs font-bold uppercase tracking-wider text-black hover:bg-neutral-200 min-h-[44px]"
             >
-              <RefreshCw className="h-4 w-4" />
+              CONNECT
             </button>
+          </form>
+
+          {/* METHOD 2: SCAN QR CODE */}
+          <div className="border border-white bg-black p-4 space-y-3">
+            <div className="text-xs font-bold uppercase tracking-wider text-neutral-400">
+              METHOD 2: SCAN QR CODE
+            </div>
             <button
               type="button"
               onClick={onOpenQrScanner}
-              className="inline-flex items-center gap-2 border border-white bg-white px-4 py-2.5 text-xs font-bold text-black hover:bg-neutral-200 min-h-[44px]"
+              className="inline-flex w-full items-center justify-center gap-2 border border-white bg-black py-3 text-xs font-bold uppercase tracking-wider text-white hover:bg-white hover:text-black min-h-[44px]"
             >
               <QrCode className="h-4 w-4" />
-              Scan Camera QR
+              SCAN QR CODE
             </button>
           </div>
-        </div>
 
-        <form onSubmit={handleQuickConnect} className="flex gap-2 pt-1">
-          <input
-            type="text"
-            inputMode="numeric"
-            maxLength={12}
-            value={roomInput}
-            onChange={(e) => setRoomInput(e.target.value.toUpperCase())}
-            placeholder="Type 3-digit Camera ID (e.g. 482)"
-            className="flex-1 border border-neutral-600 bg-black px-3 py-2 font-mono text-sm tracking-widest text-white focus:border-white focus:outline-none"
-          />
-          <button
-            type="submit"
-            className="border border-white bg-black px-4 py-2 text-xs font-semibold text-white hover:bg-white hover:text-black min-h-[44px]"
-          >
-            Connect
-          </button>
-        </form>
-      </div>
-
-      {/* Camera Cards Grid */}
-      {devices.length === 0 ? (
-        <div className="border border-neutral-800 p-8 text-center">
-          <QrCode className="mx-auto h-8 w-8 text-neutral-500" />
-          <div className="mt-2 text-sm font-semibold">No cameras added yet</div>
-          <p className="mt-1 text-xs text-neutral-400">
-            Open &ldquo;Camera&rdquo; on your camera phone, then scan its QR code or enter its 3-digit ID above.
-          </p>
-        </div>
-      ) : (
-        <div className="grid gap-4 sm:grid-cols-2">
-          {devices.map((dev) => {
-            const bat = dev.lastTelemetry?.battery ?? null;
-            const addr = dev.address || dev.lastTelemetry?.address || null;
-            const lat = dev.lat ?? dev.lastTelemetry?.lat ?? null;
-            const lng = dev.lng ?? dev.lastTelemetry?.lng ?? null;
-
-            return (
-              <div key={dev.roomId} className="border border-neutral-700 bg-black">
-                <div
-                  onClick={() => onWatchDevice(dev)}
-                  className="relative flex aspect-[16/10] cursor-pointer items-center justify-center overflow-hidden border-b border-neutral-800 bg-neutral-950"
-                >
-                  {dev.lastSnapshot ? (
-                    <img
-                      src={dev.lastSnapshot}
-                      alt={dev.name}
-                      className="h-full w-full object-cover opacity-80"
-                      referrerPolicy="no-referrer"
-                    />
-                  ) : (
-                    <div className="font-mono text-2xl font-bold tracking-widest text-neutral-500">
-                      {dev.roomId}
-                    </div>
-                  )}
-
-                  <div className="absolute top-2 left-2 right-2 flex items-center justify-between text-[11px] font-mono">
-                    <span className="bg-black/80 px-1.5 py-0.5 text-white">
-                      ID:{dev.roomId} · {dev.online ? 'ONLINE' : 'OFFLINE'}
-                    </span>
-                    <div className="flex items-center gap-2 bg-black/80 px-1.5 py-0.5 text-white">
-                      {dev.online ? (
-                        <Wifi className="h-3.5 w-3.5" />
-                      ) : (
-                        <WifiOff className="h-3.5 w-3.5 text-neutral-500" />
-                      )}
-                      {bat !== null && (
-                        <span className="inline-flex items-center gap-0.5 tabular-nums">
-                          <Battery className="h-3.5 w-3.5" />
-                          {bat}%
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="absolute flex h-14 w-14 items-center justify-center rounded-full border-2 border-white bg-black/75 text-white hover:bg-white hover:text-black transition-colors">
-                    <Play className="h-6 w-6 ml-0.5" />
-                  </div>
-                </div>
-
-                <div className="flex items-start justify-between gap-2 p-3">
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="truncate text-sm font-bold">
-                      {dev.name} <span className="font-mono text-xs text-neutral-400">(ID: {dev.roomId})</span>
-                    </div>
-                    <div className="text-xs text-neutral-400 tabular-nums">
-                      Battery: {bat !== null ? `${bat}%` : '--'}
-                    </div>
-                    {(addr || (lat !== null && lng !== null)) && (
-                      <div className="flex items-start gap-1 text-[11px] text-neutral-400">
-                        <MapPin className="h-3 w-3 mt-0.5 shrink-0" />
-                        <span className="truncate">
-                          {addr || `${lat?.toFixed(4)}, ${lng?.toFixed(4)}`}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => onRemoveDevice(dev.roomId)}
-                    aria-label="Remove camera"
-                    className="flex h-10 w-10 shrink-0 items-center justify-center border border-neutral-700 hover:border-white"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
+          {devices.length > 0 && (
+            <div className="border border-neutral-800 bg-black p-3 space-y-2">
+              <div className="text-[11px] uppercase tracking-wider text-neutral-500">
+                Recent Cameras
               </div>
-            );
-          })}
+              <div className="space-y-1.5">
+                {devices.slice(0, 4).map((dev) => (
+                  <button
+                    key={dev.roomId}
+                    type="button"
+                    onClick={() => onConnectById(dev.roomId)}
+                    className="flex w-full items-center justify-between border border-neutral-800 px-3 py-2 text-left text-xs hover:border-white min-h-[40px]"
+                  >
+                    <span className="truncate font-semibold">{dev.name}</span>
+                    <span className="font-mono text-neutral-400">ID: {dev.roomId}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {connectionMode === 'wifi' && (
+        <div className="border border-white bg-black p-4 space-y-3 text-center">
+          <div className="text-xs font-bold uppercase tracking-wider">WI-FI / HOTSPOT OFFLINE</div>
+          <p className="text-xs text-neutral-400">
+            Connect both phones to the same local Wi-Fi or mobile hotspot (no internet required), then scan the Camera&apos;s offline QR code.
+          </p>
+          <button
+            type="button"
+            onClick={onOpenWifiOffline}
+            className="w-full border border-white bg-white py-3 text-xs font-bold uppercase tracking-wider text-black hover:bg-neutral-200 min-h-[44px]"
+          >
+            SCAN WI-FI / HOTSPOT QR
+          </button>
+        </div>
+      )}
+
+      {connectionMode === 'bluetooth' && (
+        <div className="border border-white bg-black p-4 space-y-3 text-center">
+          <div className="text-xs font-bold uppercase tracking-wider">BLUETOOTH DISCOVERY</div>
+          <p className="text-xs text-neutral-400">
+            Discover and pair nearby Camera devices via Bluetooth, or switch to Wi-Fi / Hotspot if more video bandwidth is needed.
+          </p>
+          <button
+            type="button"
+            onClick={onOpenBluetooth}
+            className="w-full border border-white bg-white py-3 text-xs font-bold uppercase tracking-wider text-black hover:bg-neutral-200 min-h-[44px]"
+          >
+            DISCOVER BLUETOOTH DEVICES
+          </button>
         </div>
       )}
     </div>

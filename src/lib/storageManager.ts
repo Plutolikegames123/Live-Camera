@@ -1,12 +1,11 @@
-import {CloudRecordingItem, LocalRecordingItem, StorageTarget} from '../types/cctv';
-import {
-  isDriveSignedIn,
-  uploadVideoToGoogleDrive,
-} from './driveStorage';
-import {saveLocalRecording} from './localStore';
+import {CloudRecordingItem, LocalRecordingItem, SavedPhotoItem, StorageTarget} from '../types/cctv';
+import {isDriveSignedIn, uploadVideoToGoogleDrive} from './driveStorage';
+import {saveLocalPhoto, saveLocalRecording} from './localStore';
 
-const PHONE_ID_KEY = 'monocam_phone_3digit_id_v1';
+const PHONE_ID_KEY = 'monocam_camera_6digit_id_v1';
 const STORAGE_TARGET_KEY = 'monocam_storage_target_v1';
+const PHOTO_AUTO_SAVE_KEY = 'monocam_auto_save_photos_v1';
+const PHOTO_STORAGE_CHOICE_KEY = 'monocam_photo_storage_choice_v1';
 
 export interface DirectoryHandleLike {
   name: string;
@@ -22,28 +21,66 @@ export interface DirectoryHandleLike {
   requestPermission?(options?: {mode?: 'read' | 'readwrite'}): Promise<'granted' | 'denied' | 'prompt'>;
 }
 
+function generateRandom6DigitId(): string {
+  return String(100000 + Math.floor(Math.random() * 900000));
+}
+
 export function getOrCreatePhone3DigitId(): string {
   try {
     const existing = localStorage.getItem(PHONE_ID_KEY);
-    if (existing && /^\d{3}$/.test(existing)) {
+    if (existing && /^\d{6}$/.test(existing)) {
       return existing;
     }
-    const generated = String(Math.floor(Math.random() * 1000)).padStart(3, '0');
+    const generated = generateRandom6DigitId();
     localStorage.setItem(PHONE_ID_KEY, generated);
     return generated;
   } catch {
-    return String(Math.floor(Math.random() * 1000)).padStart(3, '0');
+    return generateRandom6DigitId();
   }
 }
 
 export function regeneratePhone3DigitId(): string {
-  const generated = String(Math.floor(Math.random() * 1000)).padStart(3, '0');
+  const generated = generateRandom6DigitId();
   try {
     localStorage.setItem(PHONE_ID_KEY, generated);
   } catch {
     // ignore
   }
   return generated;
+}
+
+export function loadAutoSavePhotos(): boolean {
+  try {
+    const raw = localStorage.getItem(PHOTO_AUTO_SAVE_KEY);
+    return raw === null ? true : raw === 'true';
+  } catch {
+    return true;
+  }
+}
+
+export function saveAutoSavePhotos(enabled: boolean): void {
+  try {
+    localStorage.setItem(PHOTO_AUTO_SAVE_KEY, String(enabled));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadPhotoStorageChoice(): 'local' | 'cloud' {
+  try {
+    const val = localStorage.getItem(PHOTO_STORAGE_CHOICE_KEY);
+    return val === 'cloud' ? 'cloud' : 'local';
+  } catch {
+    return 'local';
+  }
+}
+
+export function savePhotoStorageChoice(choice: 'local' | 'cloud'): void {
+  try {
+    localStorage.setItem(PHOTO_STORAGE_CHOICE_KEY, choice);
+  } catch {
+    // ignore
+  }
 }
 
 export async function detectPhoneModelName(fallbackId: string): Promise<string> {
@@ -87,7 +124,6 @@ export function loadSavedStorageTarget(): StorageTarget {
   } catch {
     // ignore
   }
-  // Default to internal so no Google Sign-In prompt is shown unless user picks Cloud Storage
   return 'internal';
 }
 
@@ -114,6 +150,71 @@ export async function pickSdCardDirectory(): Promise<DirectoryHandleLike> {
     throw new Error('Folder picker is not supported on this browser. Files will download to your device storage instead.');
   }
   return win.showDirectoryPicker({mode: 'readwrite'});
+}
+
+export async function saveCapturedPhoto(params: {
+  blob: Blob;
+  cameraId: string;
+  cameraName: string;
+  target: 'local' | 'cloud';
+  triggerDownload?: boolean;
+}): Promise<{label: string; item: SavedPhotoItem}> {
+  const {blob, cameraId, cameraName, target, triggerDownload = false} = params;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const fileName = `PHOTO-${cameraId}-${stamp}.jpg`;
+  const id = `photo_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+  let driveId: string | undefined;
+  let label = `Saved locally (${fileName})`;
+
+  if (target === 'cloud') {
+    if (isDriveSignedIn()) {
+      try {
+        const uploaded = await uploadVideoToGoogleDrive({
+          blob,
+          fileName,
+          cameraId,
+          cameraName,
+          durationSec: 0,
+          mimeType: 'image/jpeg',
+        });
+        driveId = uploaded.id;
+        label = `Saved to Google Drive (${fileName})`;
+      } catch {
+        label = `Drive unreachable — saved locally (${fileName})`;
+      }
+    } else {
+      label = `Sign in to Google Drive to sync — saved locally (${fileName})`;
+    }
+  }
+
+  const item: SavedPhotoItem = {
+    id,
+    fileName,
+    cameraId,
+    cameraName,
+    createdAt: Date.now(),
+    sizeBytes: blob.size,
+    mimeType: 'image/jpeg',
+    blob,
+    driveId,
+  };
+  await saveLocalPhoto(item);
+
+  if (triggerDownload && target === 'local') {
+    try {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    } catch {
+      // ignore
+    }
+  }
+
+  return {label, item};
 }
 
 export async function uploadRecordingToCloud(
@@ -202,7 +303,7 @@ export async function saveHourlySegment(params: {
         });
         return {label: `Saved to Google Drive (${uploaded.fileName})`, cloudId: uploaded.id};
       } catch {
-        // Fallback to Internal IndexedDB if offline or Drive upload interrupted
+        // Fallback to Internal IndexedDB
       }
     }
 
@@ -237,7 +338,7 @@ export async function saveHourlySegment(params: {
       await writable.close();
       return {label: `Saved to SD Card (${sdDirHandle.name}/${fileName})`};
     } catch {
-      // Fallback to IndexedDB + download trigger
+      // Fallback
     }
   }
 
@@ -263,7 +364,7 @@ export async function saveHourlySegment(params: {
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 5000);
   } catch {
-    // ignore background download restriction
+    // ignore
   }
 
   return {

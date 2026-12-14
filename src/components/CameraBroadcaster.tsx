@@ -1,21 +1,5 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {
-  Battery,
-  Bluetooth,
-  Camera,
-  Check,
-  Copy,
-  EyeOff,
-  FolderOpen,
-  HardDrive,
-  Loader2,
-  MapPin,
-  QrCode,
-  RefreshCw,
-  Save,
-  ShieldAlert,
-  X,
-} from 'lucide-react';
+import {Bluetooth, Camera, Check, EyeOff, MapPin, QrCode, X} from 'lucide-react';
 import {
   DriveAuthState,
   initDriveAuth,
@@ -24,14 +8,10 @@ import {
 } from '../lib/driveStorage';
 import {
   detectPhoneModelName,
-  DirectoryHandleLike,
   getOrCreatePhone3DigitId,
-  isDirectoryPickerSupported,
-  loadSavedStorageTarget,
-  pickSdCardDirectory,
-  regeneratePhone3DigitId,
-  saveHourlySegment,
-  saveStorageTarget,
+  loadPhotoStorageChoice,
+  saveCapturedPhoto,
+  savePhotoStorageChoice,
 } from '../lib/storageManager';
 import {
   applySenderBitrateCap,
@@ -42,9 +22,8 @@ import {
   waitForIceGathering,
 } from '../lib/webrtc';
 import {SignalingClient} from '../lib/wsClient';
-import {BANDWIDTH_PROFILES, BandwidthPreset, CameraTelemetry, StorageTarget} from '../types/cctv';
+import {BANDWIDTH_PROFILES, BandwidthPreset, CameraTelemetry} from '../types/cctv';
 import {GoogleDriveSignInButton} from './GoogleDriveSignInButton';
-import {PWAInstallButton} from './PWAInstallButton';
 import {QrCodeBox} from './QrCodeBox';
 import {QrScannerModal} from './QrScannerModal';
 
@@ -59,30 +38,21 @@ interface PendingViewerRequest {
 }
 
 const CAMERA_NAME_KEY = 'monocam_device_name';
-const ONE_HOUR_SECONDS = 3600;
-
-function formatHms(sec: number): string {
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
-}
 
 export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) => {
-  const [phoneId, setPhoneId] = useState<string>(() => getOrCreatePhone3DigitId());
+  const [phoneId] = useState<string>(() => getOrCreatePhone3DigitId());
   const [cameraName, setCameraName] = useState<string>(() => {
-    return localStorage.getItem(CAMERA_NAME_KEY) || `Phone ${getOrCreatePhone3DigitId()}`;
+    return localStorage.getItem(CAMERA_NAME_KEY) || `Phone ${phoneId}`;
   });
+
+  // Location is ONLY requested when Camera owner explicitly taps Share Location
+  const [locationSharing, setLocationSharing] = useState(false);
   const [address, setAddress] = useState<string | null>(null);
   const [coords, setCoords] = useState<{lat: number; lng: number} | null>(null);
-  const [locationPermState, setLocationPermState] = useState<'pending' | 'granted' | 'denied'>('pending');
+  const [locationMsg, setLocationMsg] = useState<string | null>(null);
 
-  const [storageTarget, setStorageTarget] = useState<StorageTarget>(() => loadSavedStorageTarget());
-  const [sdDirName, setSdDirName] = useState<string | null>(null);
-  const [autoRecSec, setAutoRecSec] = useState(0);
-  const [autoRecStatus, setAutoRecStatus] = useState<string>('Auto-recording every 1 hour');
-
-  // Google Drive auth state (used ONLY when storageTarget === 'cloud')
+  // Photo storage choice: Local (default, zero sign-in) vs Google Drive
+  const [photoStorage, setPhotoStorage] = useState<'local' | 'cloud'>(() => loadPhotoStorageChoice());
   const [driveAuth, setDriveAuth] = useState<DriveAuthState>({
     signedIn: false,
     email: null,
@@ -90,16 +60,16 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
   });
   const [driveLoggingIn, setDriveLoggingIn] = useState(false);
   const [driveError, setDriveError] = useState<string | null>(null);
+  const [photoStatus, setPhotoStatus] = useState<string | null>(null);
 
-  // Remote-controlled camera states (controlled ONLY by authorized Viewer)
+  // Camera state controlled by authorized Viewer
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [zoomLevel, setZoomLevel] = useState<number>(1);
   const [torchOn, setTorchOn] = useState(false);
   const [nightMode, setNightMode] = useState(false);
-  const [motionDetect, setMotionDetect] = useState(true);
-  const [motionTriggered, setMotionTriggered] = useState(false);
   const [preset, setPreset] = useState<BandwidthPreset>('low');
 
-  // Authorization -> Connected -> 3,2,1 -> Screen Off flow
+  // Authorization -> Connected -> 3, 2, 1 -> Display Off
   const [pendingViewers, setPendingViewers] = useState<PendingViewerRequest[]>([]);
   const [authBannerState, setAuthBannerState] = useState<'idle' | 'connected' | 'countdown'>('idle');
   const [countdownNum, setCountdownNum] = useState<number>(0);
@@ -113,11 +83,9 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
   const [viewerCount, setViewerCount] = useState(0);
   const [batteryLevel, setBatteryLevel] = useState<number | null>(null);
   const [charging, setCharging] = useState(false);
-  const [measuredKbps, setMeasuredKbps] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [copiedMsg, setCopiedMsg] = useState<string | null>(null);
 
-  // Offline Bluetooth / Hotspot P2P state
+  // Offline Wi-Fi / Hotspot pairing state
   const [offlineOfferCode, setOfflineOfferCode] = useState('');
   const [offlineAnswerInput, setOfflineAnswerInput] = useState('');
   const [offlineStatus, setOfflineStatus] = useState<string>('Idle');
@@ -129,18 +97,8 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
   const peerConnsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const offlinePcRef = useRef<RTCPeerConnection | null>(null);
   const wakeLockRef = useRef<{release: () => Promise<void>} | null>(null);
-  const prevMotionFrameRef = useRef<Uint8ClampedArray | null>(null);
   const lastTapRef = useRef<number>(0);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const sdDirHandleRef = useRef<DirectoryHandleLike | null>(null);
   const measuredKbpsRef = useRef<number>(0);
-  const audioRelayRecorderRef = useRef<MediaRecorder | null>(null);
-
-  // Hourly auto-recorder refs
-  const hourlyRecorderRef = useRef<MediaRecorder | null>(null);
-  const hourlyChunksRef = useRef<Blob[]>([]);
-  const hourlyStartAtRef = useRef<number>(Date.now());
-  const restartSegmentRef = useRef<boolean>(true);
   const countdownTimerRef = useRef<number | null>(null);
 
   const stateRef = useRef({
@@ -148,12 +106,12 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
     cameraName,
     address,
     coords,
-    storageTarget,
+    locationSharing,
+    photoStorage,
     facingMode,
+    zoomLevel,
     torchOn,
     nightMode,
-    motionDetect,
-    motionTriggered,
     preset,
     viewerCount,
     batteryLevel,
@@ -164,27 +122,24 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
     cameraName,
     address,
     coords,
-    storageTarget,
+    locationSharing,
+    photoStorage,
     facingMode,
+    zoomLevel,
     torchOn,
     nightMode,
-    motionDetect,
-    motionTriggered,
     preset,
     viewerCount,
     batteryLevel,
     charging,
   };
 
-  // Init Firebase Google Drive listener
   useEffect(() => {
-    const unsub = initDriveAuth((state) => {
+    return initDriveAuth((state) => {
       setDriveAuth(state);
     });
-    return () => unsub();
   }, []);
 
-  // Detect real phone model name on mount
   useEffect(() => {
     const saved = localStorage.getItem(CAMERA_NAME_KEY);
     if (!saved || saved.startsWith('PHONE-')) {
@@ -195,89 +150,68 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
     }
   }, [phoneId]);
 
-  const requestLocation = useCallback(() => {
-    if (!('geolocation' in navigator)) {
-      setLocationPermState('denied');
+  const toggleLocationSharing = () => {
+    if (locationSharing) {
+      setLocationSharing(false);
+      setCoords(null);
+      setAddress(null);
+      setLocationMsg(null);
+      wsRef.current?.send({
+        type: 'camera:register',
+        roomId: phoneId,
+        name: cameraName,
+        address: null,
+        lat: null,
+        lng: null,
+      });
       return;
     }
-    setLocationPermState('pending');
+
+    if (!('geolocation' in navigator)) {
+      setLocationMsg('Location unavailable on this device.');
+      return;
+    }
+
+    setLocationMsg('Requesting location permission...');
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
         const lat = Number(pos.coords.latitude.toFixed(6));
         const lng = Number(pos.coords.longitude.toFixed(6));
         setCoords({lat, lng});
-        setLocationPermState('granted');
+        setLocationSharing(true);
+        setLocationMsg('Location shared with authorized Viewer');
+        let resolvedAddr = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
         try {
           const res = await fetch(
             `/api/geocode?lat=${encodeURIComponent(String(lat))}&lng=${encodeURIComponent(String(lng))}`
           );
           if (res.ok) {
             const data = (await res.json()) as {address?: string};
-            if (data.address) {
-              setAddress(data.address);
-              return;
-            }
+            if (data.address) resolvedAddr = data.address;
           }
         } catch {
           // offline fallback
         }
-        setAddress(`${lat.toFixed(5)}, ${lng.toFixed(5)}`);
+        setAddress(resolvedAddr);
+        wsRef.current?.send({
+          type: 'camera:register',
+          roomId: phoneId,
+          name: cameraName,
+          address: resolvedAddr,
+          lat,
+          lng,
+        });
       },
       () => {
-        setLocationPermState('denied');
+        setLocationSharing(false);
+        setLocationMsg('Location permission denied.');
       },
       {enableHighAccuracy: true, timeout: 10000, maximumAge: 60000}
     );
-  }, []);
-
-  useEffect(() => {
-    requestLocation();
-  }, [requestLocation]);
-
-  const playSiren = useCallback(() => {
-    try {
-      const Ctx =
-        window.AudioContext ||
-        (window as unknown as {webkitAudioContext: typeof AudioContext}).webkitAudioContext;
-      const ctx = audioCtxRef.current ?? new Ctx();
-      audioCtxRef.current = ctx;
-      if (ctx.state === 'suspended') void ctx.resume();
-
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'square';
-      gain.gain.value = 0.25;
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-
-      const now = ctx.currentTime;
-      for (let i = 0; i < 6; i++) {
-        osc.frequency.setValueAtTime(i % 2 === 0 ? 880 : 1240, now + i * 0.25);
-      }
-      osc.start(now);
-      osc.stop(now + 1.5);
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const speakTts = useCallback((text: string) => {
-    if (!text || typeof window.speechSynthesis === 'undefined') return;
-    try {
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(text.slice(0, 200));
-      utter.rate = 1.0;
-      utter.volume = 1.0;
-      window.speechSynthesis.speak(utter);
-    } catch {
-      // ignore
-    }
-  }, []);
+  };
 
   const applyTorch = useCallback(async (enable: boolean) => {
-    const stream = streamRef.current;
-    if (!stream) return;
-    const track = stream.getVideoTracks()[0];
+    const track = streamRef.current?.getVideoTracks()[0];
     if (!track) return;
     try {
       await track.applyConstraints({
@@ -285,143 +219,82 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
       });
       setTorchOn(enable);
     } catch {
-      setErrorMsg('Torch is not supported on this browser or lens.');
+      // Torch unsupported on this device/browser
     }
   }, []);
 
-  const startHourlyRecorderSegment = useCallback((stream: MediaStream) => {
-    if (typeof MediaRecorder === 'undefined') return;
-    const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
-      ? 'video/webm;codecs=vp8'
-      : 'video/webm';
+  const captureAndSavePhoto = useCallback(async () => {
+    const video = videoRef.current;
+    if (!video || video.readyState < 2) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth || 640;
+    canvas.height = video.videoHeight || 480;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
 
-    try {
-      const recorder = new MediaRecorder(stream, {
-        mimeType,
-        videoBitsPerSecond: 140_000,
-      });
-      hourlyChunksRef.current = [];
-      hourlyStartAtRef.current = Date.now();
-      setAutoRecSec(0);
+    const z = stateRef.current.zoomLevel;
+    const sw = canvas.width / z;
+    const sh = canvas.height / z;
+    const sx = (canvas.width - sw) / 2;
+    const sy = (canvas.height - sh) / 2;
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
 
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) {
-          hourlyChunksRef.current.push(ev.data);
-        }
-      };
-
-      recorder.onstop = async () => {
-        const chunks = hourlyChunksRef.current;
-        hourlyChunksRef.current = [];
-        const durationSec = Math.max(1, Math.round((Date.now() - hourlyStartAtRef.current) / 1000));
-        if (chunks.length > 0) {
-          const blob = new Blob(chunks, {type: mimeType});
-          if (blob.size > 1024) {
-            setAutoRecStatus('Saving hourly recording...');
-            try {
-              const res = await saveHourlySegment({
-                target: stateRef.current.storageTarget,
-                blob,
-                cameraId: stateRef.current.phoneId,
-                cameraName: stateRef.current.cameraName,
-                durationSec,
-                mimeType,
-                sdDirHandle: sdDirHandleRef.current,
-              });
-              setAutoRecStatus(res.label);
-            } catch {
-              setAutoRecStatus('Failed to save recording segment');
-            }
-          }
-        }
-        if (restartSegmentRef.current && streamRef.current && streamRef.current.active) {
-          startHourlyRecorderSegment(streamRef.current);
-        }
-      };
-
-      hourlyRecorderRef.current = recorder;
-      recorder.start(5000);
-    } catch {
-      setAutoRecStatus('Auto-record unavailable on this browser');
-    }
-  }, []);
-
-  const flushAndRotateHourlyRecording = useCallback(() => {
-    const rec = hourlyRecorderRef.current;
-    if (rec && rec.state === 'recording') {
-      rec.stop();
-    }
-  }, []);
-
-  const startCameraStream = useCallback(
-    async (targetFacing: 'environment' | 'user') => {
-      try {
-        setErrorMsg(null);
-        setCameraPermDenied(false);
-        restartSegmentRef.current = false;
-        if (hourlyRecorderRef.current && hourlyRecorderRef.current.state === 'recording') {
-          hourlyRecorderRef.current.stop();
-        }
-        if (streamRef.current) {
-          streamRef.current.getTracks().forEach((t) => t.stop());
-        }
-        const profile = BANDWIDTH_PROFILES[stateRef.current.preset];
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: {ideal: targetFacing},
-            width: {ideal: profile.width},
-            height: {ideal: profile.height},
-            frameRate: {ideal: profile.fps, max: 20},
-          },
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
+    canvas.toBlob(
+      async (blob) => {
+        if (!blob) return;
+        const res = await saveCapturedPhoto({
+          blob,
+          cameraId: stateRef.current.phoneId,
+          cameraName: stateRef.current.cameraName,
+          target: stateRef.current.photoStorage,
+          triggerDownload: stateRef.current.photoStorage === 'local',
         });
-        streamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play().catch(() => {});
-        }
-        setIsStreaming(true);
+        setPhotoStatus(res.label);
+        window.setTimeout(() => setPhotoStatus(null), 3500);
+      },
+      'image/jpeg',
+      0.9
+    );
+  }, []);
 
-        restartSegmentRef.current = true;
-        startHourlyRecorderSegment(stream);
-
-        for (const pc of peerConnsRef.current.values()) {
-          const senders = pc.getSenders();
-          const newV = stream.getVideoTracks()[0];
-          const newA = stream.getAudioTracks()[0];
-          for (const s of senders) {
-            if (s.track?.kind === 'video' && newV) await s.replaceTrack(newV);
-            if (s.track?.kind === 'audio' && newA) await s.replaceTrack(newA);
-          }
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Unable to access camera & microphone';
-        setErrorMsg(`Permission needed: ${msg}`);
-        setCameraPermDenied(true);
-        setIsStreaming(false);
+  const startCameraStream = useCallback(async (targetFacing: 'environment' | 'user') => {
+    try {
+      setErrorMsg(null);
+      setCameraPermDenied(false);
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
       }
-    },
-    [startHourlyRecorderSegment]
-  );
-
-  // Hourly timer tick
-  useEffect(() => {
-    if (!isStreaming) return;
-    const id = window.setInterval(() => {
-      const elapsed = Math.floor((Date.now() - hourlyStartAtRef.current) / 1000);
-      setAutoRecSec(elapsed);
-      if (elapsed >= ONE_HOUR_SECONDS) {
-        flushAndRotateHourlyRecording();
+      const profile = BANDWIDTH_PROFILES[stateRef.current.preset];
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: {ideal: targetFacing},
+          width: {ideal: profile.width},
+          height: {ideal: profile.height},
+          frameRate: {ideal: profile.fps, max: 20},
+        },
+        audio: false,
+      });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
       }
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [isStreaming, flushAndRotateHourlyRecording]);
+      setIsStreaming(true);
 
-  // Wake Lock (keeps camera running online even while screen is pitch black) + Battery monitor
+      for (const pc of peerConnsRef.current.values()) {
+        const newV = stream.getVideoTracks()[0];
+        for (const s of pc.getSenders()) {
+          if (s.track?.kind === 'video' && newV) await s.replaceTrack(newV);
+        }
+      }
+    } catch {
+      setErrorMsg('Camera permission is required so this phone can stream video.');
+      setCameraPermDenied(true);
+      setIsStreaming(false);
+    }
+  }, []);
+
+  // Wake Lock + Battery monitor
   useEffect(() => {
     let active = true;
     const acquireWakeLock = async () => {
@@ -437,12 +310,10 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
       }
     };
     void acquireWakeLock();
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void acquireWakeLock();
-      }
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void acquireWakeLock();
     };
-    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('visibilitychange', onVis);
 
     const navBat = navigator as unknown as {
       getBattery?: () => Promise<{
@@ -475,7 +346,7 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
 
     return () => {
       active = false;
-      document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('visibilitychange', onVis);
       wakeLockRef.current?.release().catch(() => {});
       if (batObj) {
         batObj.removeEventListener('levelchange', updateBat);
@@ -484,67 +355,14 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
     };
   }, []);
 
-  // Start camera on mount or lens flip
   useEffect(() => {
     void startCameraStream(facingMode);
     return () => {
-      restartSegmentRef.current = false;
-      if (hourlyRecorderRef.current && hourlyRecorderRef.current.state === 'recording') {
-        hourlyRecorderRef.current.stop();
-      }
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
   }, [facingMode, startCameraStream]);
-
-  // Lightweight audio relay for authorized viewers (supports Earphone button even in low-BW relay mode)
-  useEffect(() => {
-    if (viewerCount === 0 || !isStreaming || !streamRef.current || typeof MediaRecorder === 'undefined') {
-      if (audioRelayRecorderRef.current && audioRelayRecorderRef.current.state === 'recording') {
-        audioRelayRecorderRef.current.stop();
-      }
-      audioRelayRecorderRef.current = null;
-      return;
-    }
-
-    const audioTracks = streamRef.current.getAudioTracks();
-    if (audioTracks.length === 0) return;
-
-    const audioOnlyStream = new MediaStream(audioTracks);
-    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-      ? 'audio/webm;codecs=opus'
-      : 'audio/webm';
-    try {
-      const mr = new MediaRecorder(audioOnlyStream, {
-        mimeType: mime,
-        audioBitsPerSecond: 16_000,
-      });
-      audioRelayRecorderRef.current = mr;
-      mr.ondataavailable = (ev) => {
-        if (ev.data.size > 0 && stateRef.current.viewerCount > 0 && wsRef.current?.isConnected()) {
-          const reader = new FileReader();
-          reader.onloadend = () => {
-            if (typeof reader.result === 'string') {
-              wsRef.current?.send({
-                type: 'relay:audio',
-                roomId: stateRef.current.phoneId,
-                chunk: reader.result,
-                mimeType: ev.data.type || mime,
-              });
-            }
-          };
-          reader.readAsDataURL(ev.data);
-        }
-      };
-      mr.start(1500);
-      return () => {
-        if (mr.state === 'recording') mr.stop();
-      };
-    } catch {
-      // ignore if audio-only MediaRecorder unsupported
-    }
-  }, [viewerCount, isStreaming]);
 
   const sendImmediateRelayFrame = useCallback(() => {
     const video = videoRef.current;
@@ -558,9 +376,18 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
     canvas.height = profile.height;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+
+    const vw = video.videoWidth || profile.width;
+    const vh = video.videoHeight || profile.height;
+    const z = s.zoomLevel;
+    const sw = vw / z;
+    const sh = vh / z;
+    const sx = (vw - sw) / 2;
+    const sy = (vh - sh) / 2;
     ctx.filter = s.nightMode ? 'brightness(1.85) contrast(1.45) grayscale(1)' : 'none';
-    ctx.drawImage(video, 0, 0, profile.width, profile.height);
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, profile.width, profile.height);
     ctx.filter = 'none';
+
     const dataUrl = canvas.toDataURL('image/jpeg', profile.jpegQuality);
     ws.send({
       type: 'relay:frame',
@@ -599,15 +426,6 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
       }
     };
 
-    pc.ontrack = (ev) => {
-      if (ev.track.kind === 'audio' && ev.streams[0]) {
-        const audioEl = new Audio();
-        audioEl.srcObject = ev.streams[0];
-        audioEl.autoplay = true;
-        audioEl.play().catch(() => {});
-      }
-    };
-
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         pc.close();
@@ -643,9 +461,9 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
           type: 'camera:register',
           roomId: stateRef.current.phoneId,
           name: stateRef.current.cameraName,
-          address: stateRef.current.address,
-          lat: stateRef.current.coords?.lat ?? null,
-          lng: stateRef.current.coords?.lng ?? null,
+          address: stateRef.current.locationSharing ? stateRef.current.address : null,
+          lat: stateRef.current.locationSharing ? stateRef.current.coords?.lat ?? null : null,
+          lng: stateRef.current.locationSharing ? stateRef.current.coords?.lng ?? null : null,
         });
       }
     });
@@ -655,8 +473,7 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
     const unsub = client.subscribe(async (msg) => {
       const type = msg.type as string;
       if (type === 'camera:registered') {
-        const count = Number(msg.viewerCount || 0);
-        setViewerCount(count);
+        setViewerCount(Number(msg.viewerCount || 0));
         if (Array.isArray(msg.pendingViewers)) {
           setPendingViewers(msg.pendingViewers as PendingViewerRequest[]);
         }
@@ -681,7 +498,11 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
           void createPeerForViewer(msg.viewerId);
         }
       } else if (type === 'viewer:left') {
-        setViewerCount(Number(msg.viewerCount || 0));
+        const nextCount = Number(msg.viewerCount || 0);
+        setViewerCount(nextCount);
+        if (nextCount === 0) {
+          setScreensaver(false);
+        }
         if (typeof msg.viewerId === 'string') {
           setPendingViewers((prev) => prev.filter((p) => p.viewerId !== msg.viewerId));
           const pc = peerConnsRef.current.get(msg.viewerId);
@@ -708,13 +529,6 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
             // ignore
           }
         }
-      } else if (type === 'relay:audio' && msg.from === 'viewer' && typeof msg.chunk === 'string') {
-        try {
-          const audio = new Audio(msg.chunk);
-          await audio.play();
-        } catch {
-          // ignore
-        }
       } else if (type === 'viewer:command') {
         const cmd = msg.command as string;
         if (cmd === 'flip') {
@@ -723,10 +537,17 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
           void applyTorch(!stateRef.current.torchOn);
         } else if (cmd === 'night') {
           setNightMode((prev) => !prev);
-        } else if (cmd === 'siren') {
-          playSiren();
-        } else if (cmd === 'tts' && typeof msg.value === 'string') {
-          speakTts(msg.value);
+        } else if (cmd === 'snapshot') {
+          void captureAndSavePhoto();
+        } else if (cmd === 'zoom' && typeof msg.value === 'number') {
+          const z = Math.max(1, Math.min(3, msg.value));
+          setZoomLevel(z);
+          const track = streamRef.current?.getVideoTracks()[0];
+          if (track) {
+            track
+              .applyConstraints({advanced: [{zoom: z} as unknown as MediaTrackConstraintSet]})
+              .catch(() => {});
+          }
         } else if (cmd === 'quality' && typeof msg.value === 'string') {
           const next = msg.value as BandwidthPreset;
           if (BANDWIDTH_PROFILES[next]) {
@@ -735,8 +556,6 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
               void applySenderBitrateCap(pc, BANDWIDTH_PROFILES[next]);
             }
           }
-        } else if (cmd === 'motion_toggle') {
-          setMotionDetect((prev) => !prev);
         }
       }
     });
@@ -749,9 +568,9 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
       offlinePcRef.current?.close();
       client.disconnect();
     };
-  }, [applyTorch, createPeerForViewer, playSiren, sendImmediateRelayFrame, speakTts]);
+  }, [applyTorch, captureAndSavePhoto, createPeerForViewer, sendImmediateRelayFrame]);
 
-  // Adaptive Sub-100kbps Relay Frame Loop + Telemetry (keeps running during Screen-Off Mode)
+  // Adaptive Relay Frame Loop + Telemetry (active while screen is off)
   useEffect(() => {
     let seq = 0;
     let bytesWindow = 0;
@@ -778,28 +597,17 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
           canvas.height = profile.height;
           const ctx = canvas.getContext('2d');
           if (ctx) {
-            ctx.filter = s.nightMode ? 'brightness(1.85) contrast(1.45) grayscale(1)' : 'none';
-            ctx.drawImage(video, 0, 0, profile.width, profile.height);
-            ctx.filter = 'none';
+            const vw = video.videoWidth || profile.width;
+            const vh = video.videoHeight || profile.height;
+            const z = s.zoomLevel;
+            const sw = vw / z;
+            const sh = vh / z;
+            const sx = (vw - sw) / 2;
+            const sy = (vh - sh) / 2;
 
-            let motion = false;
-            if (s.motionDetect) {
-              const sample = ctx.getImageData(0, 0, profile.width, profile.height).data;
-              const prev = prevMotionFrameRef.current;
-              if (prev && prev.length === sample.length) {
-                let diffCount = 0;
-                const step = 32 * 4;
-                for (let i = 0; i < sample.length; i += step) {
-                  if (Math.abs(sample[i] - prev[i]) > 34) diffCount++;
-                }
-                const totalSamples = Math.ceil(sample.length / step);
-                motion = diffCount / Math.max(1, totalSamples) > 0.08;
-              }
-              prevMotionFrameRef.current = new Uint8ClampedArray(sample);
-            }
-            if (motion !== s.motionTriggered) {
-              setMotionTriggered(motion);
-            }
+            ctx.filter = s.nightMode ? 'brightness(1.85) contrast(1.45) grayscale(1)' : 'none';
+            ctx.drawImage(video, sx, sy, sw, sh, 0, 0, profile.width, profile.height);
+            ctx.filter = 'none';
 
             const dataUrl = canvas.toDataURL('image/jpeg', adaptiveQuality);
             const approxBytes = Math.round((dataUrl.length * 3) / 4);
@@ -810,7 +618,6 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
               const currentKbps = Math.round((bytesWindow * 8) / 1000 / elapsedSec);
               const displayKbps = s.viewerCount > 0 ? currentKbps : 0;
               measuredKbpsRef.current = displayKbps;
-              setMeasuredKbps(displayKbps);
               if (s.viewerCount > 0) {
                 if (currentKbps > profile.maxKbps * 0.92) {
                   adaptiveQuality = Math.max(0.18, adaptiveQuality - 0.05);
@@ -830,7 +637,7 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
               width: profile.width,
               height: profile.height,
               seq,
-              motion,
+              motion: false,
             });
           }
         }
@@ -843,15 +650,15 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
             lens: s.facingMode,
             torch: s.torchOn,
             night: s.nightMode,
-            motion: s.motionTriggered,
+            motion: false,
             resolution: `${profile.width}x${profile.height}`,
             fps: profile.fps,
             kbps: measuredKbpsRef.current,
             lastLog: now,
             deviceName: s.cameraName,
-            address: s.address,
-            lat: s.coords?.lat ?? null,
-            lng: s.coords?.lng ?? null,
+            address: s.locationSharing ? s.address : null,
+            lat: s.locationSharing ? s.coords?.lat ?? null : null,
+            lng: s.locationSharing ? s.coords?.lng ?? null : null,
           };
           ws.send({
             type: 'camera:telemetry',
@@ -883,7 +690,6 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
       if (countdownTimerRef.current) window.clearTimeout(countdownTimerRef.current);
       setAuthBannerState('connected');
 
-      // Show "Connected", then countdown 3 -> 2 -> 1 -> turn phone screen pitch black
       countdownTimerRef.current = window.setTimeout(() => {
         setAuthBannerState('countdown');
         setCountdownNum(3);
@@ -905,33 +711,21 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
     }
   };
 
-  const handleSelectStorageTarget = async (target: StorageTarget) => {
-    setStorageTarget(target);
-    saveStorageTarget(target);
-    setDriveError(null);
+  const handleDisconnectViewers = () => {
+    for (const pc of peerConnsRef.current.values()) pc.close();
+    peerConnsRef.current.clear();
+    offlinePcRef.current?.close();
+    setScreensaver(false);
+    setViewerCount(0);
+    // Re-register room cleanly to drop active authorized viewer session
+    wsRef.current?.disconnect();
+    window.setTimeout(() => wsRef.current?.connect(), 200);
+  };
 
-    if (target === 'sdcard') {
-      if (isDirectoryPickerSupported()) {
-        try {
-          const handle = await pickSdCardDirectory();
-          sdDirHandleRef.current = handle;
-          setSdDirName(handle.name);
-          setAutoRecStatus(`SD Card folder selected: ${handle.name}`);
-        } catch {
-          setAutoRecStatus('SD Card mode: saves hourly clips to Downloads / SD storage');
-        }
-      } else {
-        setAutoRecStatus('SD Card mode: saves hourly clips to Downloads / SD storage');
-      }
-    } else if (target === 'internal') {
-      setAutoRecStatus('Internal Storage selected (auto-saves every 1 hour)');
-    } else {
-      setAutoRecStatus(
-        driveAuth.signedIn
-          ? 'Google Drive Cloud Storage active (auto-uploads every 1 hour)'
-          : 'Sign in with Google Drive below to auto-upload every 1 hour'
-      );
-    }
+  const handleSelectPhotoStorage = (choice: 'local' | 'cloud') => {
+    setPhotoStorage(choice);
+    savePhotoStorageChoice(choice);
+    setDriveError(null);
   };
 
   const handleGoogleDriveLogin = async () => {
@@ -940,41 +734,16 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
     try {
       const state = await signInToGoogleDrive();
       setDriveAuth(state);
-      setAutoRecStatus(`Google Drive connected (${state.email || 'Ready'})`);
     } catch (err) {
-      setDriveError(err instanceof Error ? err.message : 'Google Drive sign-in failed');
+      setDriveError(err instanceof Error ? err.message : 'Google sign-in failed');
     } finally {
       setDriveLoggingIn(false);
     }
   };
 
-  const handleRegenerateId = () => {
-    const nextId = regeneratePhone3DigitId();
-    setPhoneId(nextId);
-    wsRef.current?.send({
-      type: 'camera:register',
-      roomId: nextId,
-      name: cameraName,
-      address,
-      lat: coords?.lat ?? null,
-      lng: coords?.lng ?? null,
-    });
-  };
-
-  const copyPairLink = async () => {
-    const url = `${window.location.origin}/?watch=${encodeURIComponent(phoneId)}&name=${encodeURIComponent(cameraName)}`;
-    try {
-      await navigator.clipboard.writeText(url);
-      setCopiedMsg('Link Copied');
-      window.setTimeout(() => setCopiedMsg(null), 2000);
-    } catch {
-      setCopiedMsg(phoneId);
-    }
-  };
-
-  const createOfflineBluetoothOffer = async () => {
+  const createOfflineWifiOffer = async () => {
     if (!streamRef.current) return;
-    setOfflineStatus('Generating offline QR offer...');
+    setOfflineStatus('Generating local Wi-Fi / Hotspot QR...');
     offlinePcRef.current?.close();
 
     const pc = new RTCPeerConnection({iceServers: []});
@@ -987,7 +756,7 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
     await applySenderBitrateCap(pc, profile);
 
     pc.onconnectionstatechange = () => {
-      setOfflineStatus(`Offline link: ${pc.connectionState}`);
+      setOfflineStatus(`Local link: ${pc.connectionState}`);
       if (pc.connectionState === 'connected') {
         setShowOfflinePanel(false);
         setAuthBannerState('connected');
@@ -1023,7 +792,7 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
         name: cameraName,
       });
       setOfflineOfferCode(code);
-      setOfflineStatus('Offer QR ready. Scan this QR on your Viewer phone.');
+      setOfflineStatus('QR ready. Scan on Viewer phone over same Wi-Fi / Hotspot.');
     }
   };
 
@@ -1037,9 +806,9 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
     }
     try {
       await pc.setRemoteDescription({type: 'answer', sdp: bundle.sdp});
-      setOfflineStatus('Offline Bluetooth / Hotspot stream connected!');
+      setOfflineStatus('Local Wi-Fi / Hotspot connected');
     } catch (err) {
-      setOfflineStatus(err instanceof Error ? err.message : 'Failed to apply answer');
+      setOfflineStatus(err instanceof Error ? err.message : 'Failed to connect');
     }
   };
 
@@ -1053,380 +822,305 @@ export const CameraBroadcaster: React.FC<CameraBroadcasterProps> = ({onClose}) =
 
   const qrPayloadUrl = `${typeof window !== 'undefined' ? window.location.origin : ''}/?watch=${encodeURIComponent(phoneId)}&name=${encodeURIComponent(cameraName)}`;
 
+  const statusText =
+    viewerCount > 0
+      ? 'CONNECTED'
+      : wsConnected
+      ? 'WAITING FOR CONNECTION'
+      : 'CONNECTING...';
+
   return (
     <div className="fixed inset-0 z-30 flex flex-col bg-black text-white">
-      {/* Top Bar */}
-      <header className="flex items-center justify-between border-b border-neutral-800 px-4 py-3">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="inline-flex items-center gap-1.5 text-xs font-mono text-white tabular-nums">
-            {!wsConnected && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            CAMERA ID: {phoneId} · {wsConnected ? 'ONLINE' : 'OFFLINE'}
-          </span>
-        </div>
+      {/* Hidden video capture element when on minimal QR screen */}
+      <video ref={videoRef} muted playsInline autoPlay className="hidden" />
 
+      {/* Minimal Header */}
+      <header className="flex items-center justify-between border-b border-neutral-800 px-4 py-3">
+        <span className="text-sm font-bold tracking-widest">CAMERA</span>
         <button
           type="button"
           onClick={onClose}
-          aria-label="Exit Camera Mode"
-          className="flex h-10 w-10 items-center justify-center border border-neutral-700 hover:border-white shrink-0"
+          className="inline-flex items-center gap-1.5 border border-neutral-700 px-3 py-1.5 text-xs hover:border-white min-h-[36px]"
         >
-          <X className="h-5 w-5" />
+          <X className="h-4 w-4" />
+          Stop Camera
         </button>
       </header>
 
-      {/* ABOVE BANNER: Authorize / Deny -> Connected -> 3, 2, 1 */}
+      {/* AUTHORIZATION REQUEST PANEL */}
       {pendingViewers.length > 0 && (
-        <div className="border-b-2 border-white bg-white px-4 py-3 text-black">
-          <div className="mx-auto max-w-md space-y-2">
-            <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider">
-              <span>Viewer Scanned QR — Authorize?</span>
-              <span className="font-mono">{pendingViewers[0].viewerLabel}</span>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
+        <div className="border-b-2 border-white bg-white px-4 py-4 text-black">
+          <div className="mx-auto max-w-sm space-y-3 text-center">
+            <div className="text-xs font-bold uppercase tracking-widest">CONNECTION REQUEST</div>
+            <p className="text-sm font-medium">A Viewer wants to connect to your Camera.</p>
+            <div className="grid grid-cols-2 gap-3">
               <button
                 type="button"
                 onClick={() => handleAuthorizeDecision(pendingViewers[0].viewerId, true)}
-                className="border-2 border-black bg-black py-2.5 text-xs font-bold uppercase text-white hover:bg-neutral-800 min-h-[44px]"
+                className="border-2 border-black bg-black py-3 text-xs font-bold uppercase text-white hover:bg-neutral-800 min-h-[46px]"
               >
-                Authorize
+                AUTHORIZE
               </button>
               <button
                 type="button"
                 onClick={() => handleAuthorizeDecision(pendingViewers[0].viewerId, false)}
-                className="border-2 border-black bg-white py-2.5 text-xs font-bold uppercase text-black hover:bg-neutral-200 min-h-[44px]"
+                className="border-2 border-black bg-white py-3 text-xs font-bold uppercase text-black hover:bg-neutral-200 min-h-[46px]"
               >
-                Deny
+                DENY
               </button>
             </div>
           </div>
         </div>
       )}
 
+      {/* CONNECTED + COUNTDOWN 3, 2, 1 */}
       {authBannerState !== 'idle' && (
-        <div className="border-b-2 border-white bg-white px-4 py-4 text-center text-black">
-          <div className="mx-auto max-w-md">
+        <div className="border-b-2 border-white bg-white px-4 py-5 text-center text-black">
+          <div className="mx-auto max-w-sm space-y-1">
             {authBannerState === 'connected' ? (
-              <div className="flex items-center justify-center gap-2 text-base font-bold uppercase tracking-widest">
-                <Check className="h-5 w-5" />
-                Connected
-              </div>
-            ) : (
-              <div className="space-y-1">
-                <div className="text-xs font-bold uppercase tracking-widest">
-                  Connected · Turning Screen Off In
+              <>
+                <div className="flex items-center justify-center gap-2 text-lg font-bold tracking-widest">
+                  <Check className="h-5 w-5" />
+                  CONNECTED
                 </div>
-                <div className="font-mono text-4xl font-black tabular-nums">{countdownNum}</div>
-              </div>
+                <div className="text-xs">Connection established successfully.</div>
+              </>
+            ) : (
+              <>
+                <div className="text-xs font-bold uppercase tracking-widest">CONNECTED</div>
+                <div className="font-mono text-6xl font-black tabular-nums">{countdownNum}</div>
+              </>
             )}
           </div>
         </div>
       )}
 
-      {/* Main Content */}
-      <div className="flex-1 overflow-y-auto px-4 py-4">
-        <div className="mx-auto flex max-w-md flex-col items-center space-y-3 text-center">
-          {/* Direct Auto-Download / Install Camera App Button */}
-          <div className="w-full">
-            <PWAInstallButton label="Download Camera App" prominent />
-          </div>
-
-          {/* Permission Popup Bar if Camera/Mic or Location still needed */}
-          {(cameraPermDenied || locationPermState === 'denied') && (
-            <div className="w-full border border-white bg-neutral-950 p-3 text-left text-xs space-y-2">
-              <div className="flex items-center gap-2 font-bold">
-                <ShieldAlert className="h-4 w-4 shrink-0" />
-                <span>Permissions Needed</span>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {cameraPermDenied && (
-                  <button
-                    type="button"
-                    onClick={() => void startCameraStream(facingMode)}
-                    className="border border-white bg-white px-3 py-1.5 text-xs font-semibold text-black"
-                  >
-                    Allow Camera &amp; Mic
-                  </button>
-                )}
-                {locationPermState === 'denied' && (
-                  <button
-                    type="button"
-                    onClick={requestLocation}
-                    className="border border-white bg-white px-3 py-1.5 text-xs font-semibold text-black"
-                  >
-                    Allow Location
-                  </button>
-                )}
-              </div>
+      {/* Simple Camera Opening Screen */}
+      <main className="flex-1 overflow-y-auto px-4 py-6">
+        <div className="mx-auto flex max-w-sm flex-col items-center space-y-5 text-center">
+          {/* Permission Notice only when needed */}
+          {cameraPermDenied && (
+            <div className="w-full border border-white bg-neutral-950 p-4 text-xs space-y-2">
+              <div className="font-bold">Camera Permission Needed</div>
+              <p className="text-neutral-300">
+                Allow camera access so this phone can stream video to your authorized Viewer.
+              </p>
+              <button
+                type="button"
+                onClick={() => void startCameraStream(facingMode)}
+                className="w-full border border-white bg-white py-2.5 text-xs font-bold text-black min-h-[42px]"
+              >
+                Allow Camera
+              </button>
             </div>
           )}
 
-          {/* 3-Digit Camera ID + QR Code */}
-          <div className="w-full border border-white bg-black p-4">
-            <div className="text-xs uppercase tracking-widest text-neutral-400">
-              Camera ID &amp; QR Code
+          {/* QR Code + Camera ID + Status */}
+          <div className="w-full border border-white bg-black p-5 space-y-4">
+            <div className="flex justify-center">
+              <QrCodeBox value={qrPayloadUrl} size={184} />
             </div>
-            <div className="mt-1 font-mono text-4xl font-bold tracking-[0.25em] tabular-nums">
-              {phoneId}
+
+            <div className="space-y-1">
+              <div className="text-xs uppercase tracking-widest text-neutral-400">CAMERA ID</div>
+              <div className="font-mono text-3xl font-bold tracking-[0.25em] tabular-nums">
+                {phoneId}
+              </div>
             </div>
-            <div className="mt-3 flex justify-center">
-              <QrCodeBox value={qrPayloadUrl} size={160} />
-            </div>
-            <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={copyPairLink}
-                className="inline-flex items-center gap-1.5 border border-neutral-600 px-3 py-2 text-xs hover:border-white min-h-[40px]"
-              >
-                <Copy className="h-3.5 w-3.5" />
-                {copiedMsg || 'Copy Link'}
-              </button>
-              <button
-                type="button"
-                onClick={handleRegenerateId}
-                className="inline-flex items-center gap-1.5 border border-neutral-600 px-3 py-2 text-xs hover:border-white min-h-[40px]"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                New ID
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowOfflinePanel(true)}
-                className="inline-flex items-center gap-1.5 border border-neutral-600 px-3 py-2 text-xs hover:border-white min-h-[40px]"
-              >
-                <Bluetooth className="h-3.5 w-3.5" />
-                Offline BT / Hotspot
-              </button>
+
+            <div className="border-t border-neutral-800 pt-3 text-xs font-mono tracking-wider">
+              STATUS: <span className="font-bold text-white">{statusText}</span>
             </div>
           </div>
 
-          {/* Hourly Auto-Save Storage Choice (Google Drive Sign-In appears ONLY if CLOUD STORAGE selected) */}
-          <div className="w-full border border-neutral-700 bg-neutral-950 p-3 text-left">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-bold flex items-center gap-1.5">
-                <HardDrive className="h-3.5 w-3.5" />
-                Auto-Save Every 1 Hour To:
-              </span>
-              <span className="font-mono tabular-nums text-neutral-300">
-                {formatHms(autoRecSec)} / 01:00:00
-              </span>
+          {photoStatus && (
+            <div className="w-full border border-white bg-neutral-950 px-3 py-2 text-xs">
+              {photoStatus}
             </div>
+          )}
 
-            <div className="mt-2 grid grid-cols-3 gap-1.5">
-              {(
-                [
-                  {id: 'sdcard', label: 'SD CARD'},
-                  {id: 'internal', label: 'INTERNAL'},
-                  {id: 'cloud', label: 'CLOUD STORAGE'},
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => void handleSelectStorageTarget(opt.id)}
-                  className={`border py-2 px-1 text-[11px] font-semibold min-h-[40px] ${
-                    storageTarget === opt.id
-                      ? 'border-white bg-white text-black'
-                      : 'border-neutral-700 bg-black text-white hover:border-white'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+          {errorMsg && !cameraPermDenied && (
+            <div className="w-full border border-white bg-neutral-950 px-3 py-2 text-xs">
+              {errorMsg}
             </div>
+          )}
 
-            {storageTarget === 'sdcard' && isDirectoryPickerSupported() && (
+          {/* Minimal Photo Saving Option (Google Sign-in strictly hidden unless Google Drive is chosen) */}
+          <div className="w-full border border-neutral-800 bg-neutral-950 p-3 text-left space-y-2">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-neutral-400">
+              Captured Photo Storage
+            </div>
+            <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => void handleSelectStorageTarget('sdcard')}
-                className="mt-2 inline-flex w-full items-center justify-center gap-1.5 border border-neutral-600 py-2 text-xs hover:border-white"
+                onClick={() => handleSelectPhotoStorage('local')}
+                className={`border py-2 text-xs font-semibold min-h-[40px] ${
+                  photoStorage === 'local'
+                    ? 'border-white bg-white text-black'
+                    : 'border-neutral-700 text-white'
+                }`}
               >
-                <FolderOpen className="h-3.5 w-3.5" />
-                {sdDirName ? `SD Folder: ${sdDirName}` : 'Choose SD Card Folder'}
+                LOCAL STORAGE
               </button>
-            )}
+              <button
+                type="button"
+                onClick={() => handleSelectPhotoStorage('cloud')}
+                className={`border py-2 text-xs font-semibold min-h-[40px] ${
+                  photoStorage === 'cloud'
+                    ? 'border-white bg-white text-black'
+                    : 'border-neutral-700 text-white'
+                }`}
+              >
+                GOOGLE DRIVE
+              </button>
+            </div>
 
-            {/* Sign in ONLY shown when Cloud Storage is selected */}
-            {storageTarget === 'cloud' && (
-              <div className="mt-3 border-t border-neutral-800 pt-3 space-y-2">
+            {photoStorage === 'cloud' && (
+              <div className="pt-1 space-y-2">
                 {driveAuth.signedIn ? (
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="truncate text-neutral-200">
-                      Google Drive: <strong>{driveAuth.email || 'Connected'}</strong>
+                    <span className="truncate text-neutral-300">
+                      Signed in: {driveAuth.email || 'Google Drive'}
                     </span>
                     <button
                       type="button"
                       onClick={() => void signOutGoogleDrive()}
                       className="shrink-0 border border-neutral-600 px-2.5 py-1 text-[11px] hover:border-white"
                     >
-                      Sign Out
+                      Disconnect
                     </button>
                   </div>
                 ) : (
-                  <div className="space-y-2">
-                    <p className="text-[11px] text-neutral-400">
-                      Sign in to Google Drive to automatically save hourly footage to Cloud Storage.
-                    </p>
-                    <GoogleDriveSignInButton
-                      onClick={() => void handleGoogleDriveLogin()}
-                      loading={driveLoggingIn}
-                    />
-                  </div>
+                  <GoogleDriveSignInButton
+                    onClick={() => void handleGoogleDriveLogin()}
+                    loading={driveLoggingIn}
+                  />
                 )}
                 {driveError && <div className="text-[11px] text-white">{driveError}</div>}
               </div>
             )}
-
-            <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-neutral-400">
-              <span className="truncate">{autoRecStatus}</span>
-              <button
-                type="button"
-                onClick={flushAndRotateHourlyRecording}
-                className="shrink-0 inline-flex items-center gap-1 border border-neutral-600 px-2 py-1 text-[11px] text-white hover:border-white"
-              >
-                <Save className="h-3 w-3" />
-                Save Now
-              </button>
-            </div>
           </div>
 
-          {/* Live Camera Feed Preview (No manual Camera tools; Viewer controls remotely) */}
-          <div className="relative w-full overflow-hidden border border-neutral-700 bg-neutral-950 aspect-[4/3]">
-            <video
-              ref={videoRef}
-              muted
-              playsInline
-              autoPlay
-              className={`h-full w-full object-cover ${nightMode ? 'grayscale contrast-150 brightness-150' : ''}`}
-            />
-            {!isStreaming && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/90 p-4 text-xs text-neutral-300">
-                <Camera className="mb-2 h-8 w-8" />
-                <span>Waiting for camera permission...</span>
-              </div>
-            )}
-            <div className="absolute bottom-1.5 left-1.5 bg-black/80 px-2 py-0.5 text-[11px] font-mono tabular-nums">
-              {BANDWIDTH_PROFILES[preset].width}x{BANDWIDTH_PROFILES[preset].height} · {measuredKbps} kbps
-            </div>
-            {motionTriggered && (
-              <div className="absolute top-1.5 right-1.5 border border-white bg-white px-1.5 py-0.5 text-[10px] font-bold text-black">
-                MOTION
+          {/* Simple Controls for Owner Only: Local Wi-Fi QR, Optional Location Share, Disconnect / Screen Off */}
+          <div className="w-full space-y-2">
+            <button
+              type="button"
+              onClick={() => setShowOfflinePanel(true)}
+              className="inline-flex w-full items-center justify-center gap-2 border border-neutral-700 py-2.5 text-xs hover:border-white min-h-[42px]"
+            >
+              <Bluetooth className="h-4 w-4" />
+              Offline Wi-Fi / Hotspot QR
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleLocationSharing}
+              className={`inline-flex w-full items-center justify-center gap-2 border py-2.5 text-xs min-h-[42px] ${
+                locationSharing ? 'border-white bg-white text-black font-semibold' : 'border-neutral-700 text-white hover:border-white'
+              }`}
+            >
+              <MapPin className="h-4 w-4" />
+              {locationSharing ? 'Sharing Location (Tap to Stop)' : 'Share Location (Optional)'}
+            </button>
+            {locationMsg && <div className="text-[11px] text-neutral-400">{locationMsg}</div>}
+
+            {viewerCount > 0 && (
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setScreensaver(true)}
+                  className="inline-flex items-center justify-center gap-1.5 border border-white bg-white py-2.5 text-xs font-bold text-black min-h-[44px]"
+                >
+                  <EyeOff className="h-4 w-4" />
+                  Display Off
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDisconnectViewers}
+                  className="border border-neutral-600 py-2.5 text-xs font-semibold hover:border-white min-h-[44px]"
+                >
+                  Disconnect Viewer
+                </button>
               </div>
             )}
           </div>
 
-          {errorMsg && (
-            <div className="w-full border border-white bg-neutral-950 px-3 py-2 text-xs text-white">
-              {errorMsg}
+          {!isStreaming && !cameraPermDenied && (
+            <div className="text-xs text-neutral-500">
+              <Camera className="inline h-3.5 w-3.5 mr-1" />
+              Initializing camera...
             </div>
           )}
-
-          {/* Device Identity & Location shared only with Authorized Viewer */}
-          <div className="w-full border border-neutral-800 bg-neutral-950 p-3 text-left text-xs space-y-1">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold truncate">{cameraName}</span>
-              <span className="font-mono tabular-nums text-neutral-400">
-                <Battery className="inline h-3.5 w-3.5 mr-1" />
-                {batteryLevel !== null ? `${batteryLevel}%${charging ? '+' : ''}` : '--%'} · Viewers:{' '}
-                {viewerCount}
-              </span>
-            </div>
-            <div className="flex items-start gap-1.5 text-[11px] text-neutral-400">
-              <MapPin className="h-3.5 w-3.5 mt-0.5 shrink-0" />
-              <span className="break-words">
-                {address
-                  ? address
-                  : coords
-                  ? `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`
-                  : 'Waiting for location...'}
-              </span>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setScreensaver(true)}
-            className="inline-flex w-full items-center justify-center gap-2 border border-neutral-700 bg-black py-3 text-xs font-semibold text-white hover:border-white min-h-[44px]"
-          >
-            <EyeOff className="h-4 w-4" />
-            Turn Screen Off (Keep Camera Online)
-          </button>
         </div>
-      </div>
+      </main>
 
-      {/* Pitch-Black Screen-Off Mode (Camera, WebRTC/Relay, and Auto-Record stay active!) */}
+      {/* Screen-Off Mode (keeps browser stream alive; true OS screen-off service requires native Android APK) */}
       {screensaver && (
         <div
           onClick={handleScreensaverTap}
-          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black select-none"
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black select-none p-6 text-center"
         >
-          <p className="text-[11px] text-neutral-900">Double-tap anywhere to wake screen</p>
+          <p className="text-[11px] text-neutral-800">
+            Display Off · Double-tap anywhere to wake or stop camera
+          </p>
         </div>
       )}
 
-      {/* Offline Bluetooth / Hotspot QR Pairing Modal */}
+      {/* Offline Wi-Fi / Hotspot QR Pairing Modal */}
       {showOfflinePanel && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/90 p-4 overflow-y-auto">
           <div className="w-full max-w-md border border-white bg-black p-5 text-white">
             <div className="flex items-center justify-between">
-              <h2 className="text-base font-bold">Offline Bluetooth / Hotspot Link</h2>
+              <h2 className="text-base font-bold">Offline Wi-Fi / Hotspot QR</h2>
               <button type="button" onClick={() => setShowOfflinePanel(false)} className="p-1">
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <p className="mt-2 text-xs text-neutral-300 leading-relaxed">
-              Connect the two phones over Hotspot or Bluetooth Tethering with no internet, then scan QR codes between the Camera App and Viewer App.
+            <p className="mt-2 text-xs text-neutral-300">
+              Connect both phones to the same Wi-Fi or Hotspot (no internet needed), then generate and scan the QR below.
             </p>
-
             <div className="mt-3 border border-neutral-800 bg-neutral-950 p-2 text-xs font-mono">
-              Status: {offlineStatus}
+              {offlineStatus}
             </div>
-
             <button
               type="button"
-              onClick={createOfflineBluetoothOffer}
-              className="mt-3 w-full border border-white bg-white py-2.5 text-xs font-semibold text-black hover:bg-neutral-200 min-h-[44px]"
+              onClick={createOfflineWifiOffer}
+              className="mt-3 w-full border border-white bg-white py-2.5 text-xs font-bold text-black min-h-[44px]"
             >
-              1. Generate Camera Offer QR
+              1. Generate Camera QR
             </button>
 
             {offlineOfferCode && (
               <div className="mt-3 flex flex-col items-center space-y-2 border border-neutral-800 p-3">
-                <div className="text-[11px] text-neutral-400">Scan this QR on Viewer Phone:</div>
                 <QrCodeBox value={offlineOfferCode} size={200} />
-                <button
-                  type="button"
-                  onClick={() => navigator.clipboard.writeText(offlineOfferCode)}
-                  className="w-full border border-neutral-600 py-2 text-xs hover:border-white"
-                >
-                  Copy Offer Code
-                </button>
               </div>
             )}
 
             <div className="mt-4 space-y-2">
-              <label className="block text-xs text-neutral-400">2. Scan or Paste Viewer Answer</label>
               <button
                 type="button"
                 onClick={() => setShowOfflineQrScanner(true)}
-                className="inline-flex w-full items-center justify-center gap-2 border border-white bg-black py-2.5 text-xs font-semibold text-white hover:bg-neutral-900 min-h-[44px]"
+                className="inline-flex w-full items-center justify-center gap-2 border border-white bg-black py-2.5 text-xs font-semibold text-white min-h-[44px]"
               >
                 <QrCode className="h-4 w-4" />
-                Scan Viewer Answer QR
+                2. Scan Viewer Answer QR
               </button>
               <textarea
                 value={offlineAnswerInput}
                 onChange={(e) => setOfflineAnswerInput(e.target.value)}
                 rows={2}
-                placeholder="Or paste MC1:... answer from Viewer"
+                placeholder="Or paste Answer code..."
                 className="w-full border border-neutral-700 bg-black p-2 font-mono text-[11px] text-white"
               />
-              <button
-                type="button"
-                onClick={() => void acceptOfflineAnswer()}
-                className="w-full border border-white bg-white py-2.5 text-xs font-semibold text-black hover:bg-neutral-200 min-h-[44px]"
-              >
-                Connect Offline Stream
-              </button>
+              {offlineAnswerInput && (
+                <button
+                  type="button"
+                  onClick={() => void acceptOfflineAnswer()}
+                  className="w-full border border-white bg-white py-2.5 text-xs font-bold text-black min-h-[44px]"
+                >
+                  Connect
+                </button>
+              )}
             </div>
           </div>
         </div>

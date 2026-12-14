@@ -110,6 +110,18 @@ export interface CloudRecordingItem {
   mimeType: string;
 }
 
+export interface SavedPhotoItem {
+  id: string;
+  fileName: string;
+  cameraId: string;
+  cameraName: string;
+  createdAt: number;
+  sizeBytes: number;
+  mimeType: string;
+  blob: Blob;
+  driveId?: string;
+}
+
 export type RemoteCommand =
   | 'flip'
   | 'torch'
@@ -118,4 +130,5 @@ export type RemoteCommand =
   | 'tts'
   | 'quality'
   | 'snapshot'
+  | 'zoom'
   | 'motion_toggle';

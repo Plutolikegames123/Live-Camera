@@ -248,6 +248,27 @@ async function startServer() {
     res.json({ok: true, rooms: rooms.size, ts: Date.now()});
   });
 
+  app.get('/api/apk-status', (_req, res) => {
+    const downloadsDir = path.resolve(__dirname, 'public', 'downloads');
+    const checkApk = (fileName: string) => {
+      const fullPath = path.resolve(downloadsDir, fileName);
+      if (!fullPath.startsWith(downloadsDir + path.sep) || !fs.existsSync(fullPath)) {
+        return {available: false, sizeBytes: 0, url: null};
+      }
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile() || stat.size < 1024) {
+        return {available: false, sizeBytes: 0, url: null};
+      }
+      return {available: true, sizeBytes: stat.size, url: `/downloads/${fileName}`};
+    };
+
+    res.json({
+      camera: checkApk('camera-release.apk'),
+      viewer: checkApk('viewer-release.apk'),
+      buildEnvironment: 'web-nodejs-no-android-sdk',
+    });
+  });
+
   app.get('/api/recordings', (_req, res) => {
     res.json({recordings: listCloudRecordingsFromDisk()});
   });
@@ -515,9 +536,9 @@ async function startServer() {
         const regAddr = sanitizeAddress(msg.address);
         const regLat = parseCoord(msg.lat, -90, 90);
         const regLng = parseCoord(msg.lng, -180, 180);
-        if (regAddr !== null) room.address = regAddr;
-        if (regLat !== null) room.lat = regLat;
-        if (regLng !== null) room.lng = regLng;
+        room.address = regAddr;
+        room.lat = regLat;
+        room.lng = regLng;
         room.telemetry.deviceName = room.cameraName;
         room.telemetry.address = room.address;
         room.telemetry.lat = room.lat;

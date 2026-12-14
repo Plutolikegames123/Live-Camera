@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useState} from 'react';
-import {Cloud, Download, HardDrive, Play, RefreshCw, Trash2, Upload, X} from 'lucide-react';
+import {Cloud, Download, HardDrive, RefreshCw, Trash2, Upload, X} from 'lucide-react';
 import {
   deleteGoogleDriveRecording,
   DriveAuthState,
@@ -9,9 +9,15 @@ import {
   signInToGoogleDrive,
   signOutGoogleDrive,
 } from '../lib/driveStorage';
-import {deleteLocalRecording, listLocalRecordings, saveLocalRecording} from '../lib/localStore';
-import {loadSavedStorageTarget, uploadRecordingToCloud} from '../lib/storageManager';
-import {CloudRecordingItem, LocalRecordingItem} from '../types/cctv';
+import {deleteLocalPhoto, listLocalPhotos, saveLocalPhoto} from '../lib/localStore';
+import {
+  loadAutoSavePhotos,
+  loadPhotoStorageChoice,
+  saveAutoSavePhotos,
+  savePhotoStorageChoice,
+  uploadRecordingToCloud,
+} from '../lib/storageManager';
+import {CloudRecordingItem, SavedPhotoItem} from '../types/cctv';
 import {GoogleDriveSignInButton} from './GoogleDriveSignInButton';
 
 interface CloudStoragePanelProps {
@@ -25,14 +31,11 @@ function formatBytes(bytes: number | string | undefined): string {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function formatSec(sec: number): string {
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${m}m ${s}s`;
-}
-
 export const CloudStoragePanel: React.FC<CloudStoragePanelProps> = ({refreshTrigger}) => {
-  const [viewCloud, setViewCloud] = useState<boolean>(() => loadSavedStorageTarget() === 'cloud');
+  const [autoSave, setAutoSave] = useState<boolean>(() => loadAutoSavePhotos());
+  const [storageChoice, setStorageChoice] = useState<'local' | 'cloud'>(() =>
+    loadPhotoStorageChoice()
+  );
   const [driveAuth, setDriveAuth] = useState<DriveAuthState>({
     signedIn: false,
     email: null,
@@ -41,11 +44,13 @@ export const CloudStoragePanel: React.FC<CloudStoragePanelProps> = ({refreshTrig
   const [loggingIn, setLoggingIn] = useState(false);
 
   const [driveFiles, setDriveFiles] = useState<CloudRecordingItem[]>([]);
-  const [localFiles, setLocalFiles] = useState<LocalRecordingItem[]>([]);
+  const [localPhotos, setLocalPhotos] = useState<SavedPhotoItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [uploadingId, setUploadingId] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [playingUrl, setPlayingUrl] = useState<{url: string; title: string; revoke?: boolean} | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<{url: string; title: string; revoke?: boolean} | null>(
+    null
+  );
   const [confirmDelete, setConfirmDelete] = useState<
     {type: 'drive'; id: string; name: string} | {type: 'local'; id: string; name: string} | null
   >(null);
@@ -59,25 +64,37 @@ export const CloudStoragePanel: React.FC<CloudStoragePanelProps> = ({refreshTrig
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const local = await listLocalRecordings().catch(() => []);
-      setLocalFiles(local);
+      const photos = await listLocalPhotos().catch(() => []);
+      setLocalPhotos(photos);
 
-      if (viewCloud && driveAuth.signedIn) {
+      if (storageChoice === 'cloud' && driveAuth.signedIn) {
         const files = await listGoogleDriveRecordings();
         setDriveFiles(files);
       } else {
         setDriveFiles([]);
       }
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : 'Failed to load recordings');
+      setStatusMsg(err instanceof Error ? err.message : 'Failed to load saved photos');
     } finally {
       setLoading(false);
     }
-  }, [viewCloud, driveAuth.signedIn]);
+  }, [storageChoice, driveAuth.signedIn]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll, refreshTrigger]);
+
+  const toggleAutoSave = () => {
+    const next = !autoSave;
+    setAutoSave(next);
+    saveAutoSavePhotos(next);
+  };
+
+  const selectStorageChoice = (choice: 'local' | 'cloud') => {
+    setStorageChoice(choice);
+    savePhotoStorageChoice(choice);
+    setStatusMsg(null);
+  };
 
   const handleDriveSignIn = async () => {
     setLoggingIn(true);
@@ -92,35 +109,33 @@ export const CloudStoragePanel: React.FC<CloudStoragePanelProps> = ({refreshTrig
     }
   };
 
-  const handlePlayDriveFile = async (file: CloudRecordingItem) => {
-    setStatusMsg(`Loading ${file.fileName} from Google Drive...`);
+  const handleViewDrivePhoto = async (file: CloudRecordingItem) => {
+    setStatusMsg(`Loading ${file.fileName}...`);
     try {
       const url = await fetchGoogleDriveFileBlobUrl(file.id);
       setStatusMsg(null);
-      setPlayingUrl({url, title: file.fileName, revoke: true});
+      setPreviewUrl({url, title: file.fileName, revoke: true});
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : 'Unable to play file');
+      setStatusMsg(err instanceof Error ? err.message : 'Unable to open file');
     }
   };
 
-  const handleUploadLocalToDrive = async (item: LocalRecordingItem) => {
+  const handleUploadLocalToDrive = async (item: SavedPhotoItem) => {
     if (!driveAuth.signedIn) {
-      setViewCloud(true);
-      setStatusMsg('Sign in to Google Drive first to upload.');
+      setStatusMsg('Sign in to Google Drive first.');
       return;
     }
     setUploadingId(item.id);
-    setStatusMsg(null);
     try {
       const uploaded = await uploadRecordingToCloud(
         item.blob,
         item.cameraId,
         item.cameraName,
-        item.durationSec,
+        0,
         item.mimeType,
         item.fileName
       );
-      await saveLocalRecording({...item, cloudId: uploaded.id});
+      await saveLocalPhoto({...item, driveId: uploaded.id});
       await loadAll();
       setStatusMsg(`Uploaded ${item.fileName} to Google Drive`);
     } catch (err) {
@@ -144,194 +159,201 @@ export const CloudStoragePanel: React.FC<CloudStoragePanelProps> = ({refreshTrig
         setStatusMsg(err instanceof Error ? err.message : 'Delete failed');
       }
     } else {
-      await deleteLocalRecording(target.id);
+      await deleteLocalPhoto(target.id);
       await loadAll();
     }
   };
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6 p-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-800 pb-4">
-        <div>
-          <h2 className="text-lg font-bold">Saved Recordings</h2>
-          <p className="mt-1 text-xs text-neutral-400">
-            Browse local Internal Storage clips, or switch to Cloud Storage (Google Drive) when needed.
-          </p>
+    <div className="mx-auto max-w-md space-y-4 p-4">
+      <div className="border border-neutral-800 bg-black p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-bold uppercase tracking-wider">Automatic Photo Saving</span>
+          <button
+            type="button"
+            onClick={toggleAutoSave}
+            className={`border px-3 py-1.5 text-xs font-bold ${
+              autoSave ? 'border-white bg-white text-black' : 'border-neutral-700 text-white'
+            }`}
+          >
+            {autoSave ? 'ON' : 'OFF'}
+          </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
-            onClick={() => setViewCloud(false)}
-            className={`border px-3 py-2 text-xs font-semibold min-h-[40px] ${
-              !viewCloud ? 'border-white bg-white text-black' : 'border-neutral-700 text-white'
+            onClick={() => selectStorageChoice('local')}
+            className={`border py-2.5 text-xs font-bold min-h-[42px] ${
+              storageChoice === 'local'
+                ? 'border-white bg-white text-black'
+                : 'border-neutral-700 text-white'
             }`}
           >
-            Internal / SD
+            LOCAL STORAGE
           </button>
           <button
             type="button"
-            onClick={() => setViewCloud(true)}
-            className={`border px-3 py-2 text-xs font-semibold min-h-[40px] ${
-              viewCloud ? 'border-white bg-white text-black' : 'border-neutral-700 text-white'
+            onClick={() => selectStorageChoice('cloud')}
+            className={`border py-2.5 text-xs font-bold min-h-[42px] ${
+              storageChoice === 'cloud'
+                ? 'border-white bg-white text-black'
+                : 'border-neutral-700 text-white'
             }`}
           >
-            Cloud Storage
-          </button>
-          <button
-            type="button"
-            onClick={() => void loadAll()}
-            aria-label="Refresh recordings"
-            className="inline-flex items-center justify-center border border-neutral-600 px-3 py-2 text-xs hover:border-white min-h-[40px]"
-          >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            GOOGLE DRIVE
           </button>
         </div>
       </div>
 
       {statusMsg && (
-        <div className="border border-white bg-neutral-950 px-3 py-2 text-xs text-white">{statusMsg}</div>
+        <div className="border border-white bg-neutral-950 px-3 py-2 text-xs">{statusMsg}</div>
       )}
 
-      {/* Cloud Storage (Google Drive) — Sign-In ONLY shown when Cloud Storage is selected */}
-      {viewCloud && (
+      {/* GOOGLE DRIVE STORAGE — Sign-In strictly ONLY shown when user chooses Google Drive */}
+      {storageChoice === 'cloud' && (
         <section className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 border border-neutral-800 bg-neutral-950 p-3">
-            <div className="flex items-center gap-2 text-xs font-bold">
-              <Cloud className="h-4 w-4" />
-              <span>
+          <div className="border border-neutral-800 bg-neutral-950 p-3 space-y-2">
+            <div className="flex items-center justify-between text-xs font-bold">
+              <span className="inline-flex items-center gap-1.5">
+                <Cloud className="h-4 w-4" />
                 {driveAuth.signedIn
-                  ? `Google Drive Connected (${driveAuth.email || 'Ready'})`
-                  : 'Google Drive Cloud Storage'}
+                  ? `Connected: ${driveAuth.email || 'Google Drive'}`
+                  : 'Google Drive Storage'}
               </span>
+              {driveAuth.signedIn && (
+                <button
+                  type="button"
+                  onClick={() => void signOutGoogleDrive()}
+                  className="border border-neutral-600 px-2.5 py-1 text-[11px] hover:border-white"
+                >
+                  Disconnect
+                </button>
+              )}
             </div>
-            {driveAuth.signedIn ? (
-              <button
-                type="button"
-                onClick={() => void signOutGoogleDrive()}
-                className="border border-neutral-600 px-3 py-1.5 text-xs hover:border-white"
-              >
-                Sign Out
-              </button>
-            ) : (
-              <div className="w-full sm:w-56">
-                <GoogleDriveSignInButton onClick={() => void handleDriveSignIn()} loading={loggingIn} />
-              </div>
+
+            {!driveAuth.signedIn && (
+              <GoogleDriveSignInButton onClick={() => void handleDriveSignIn()} loading={loggingIn} />
             )}
           </div>
 
-          {driveAuth.signedIn &&
-            (driveFiles.length === 0 ? (
-              <div className="border border-neutral-800 p-6 text-center text-xs text-neutral-400">
-                {loading
-                  ? 'Loading Google Drive recordings...'
-                  : 'No recordings in "MonoCam CCTV Recordings" folder yet.'}
+          {driveAuth.signedIn && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs text-neutral-400">
+                <span>Google Drive Photos ({driveFiles.length})</span>
+                <button type="button" onClick={() => void loadAll()} aria-label="Refresh Drive">
+                  <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                </button>
               </div>
-            ) : (
-              <div className="divide-y divide-neutral-800 border border-neutral-800">
-                {driveFiles.map((file) => (
-                  <div key={file.id} className="flex flex-wrap items-center justify-between gap-3 p-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-sm font-medium">{file.fileName}</div>
-                      <div className="text-xs text-neutral-400 tabular-nums">
-                        ID:{file.cameraId} ({file.cameraName}) · {formatSec(file.durationSec)} ·{' '}
-                        {formatBytes(file.sizeBytes)} · {new Date(file.createdAt).toLocaleString()}
+              {driveFiles.length === 0 ? (
+                <div className="border border-neutral-800 p-5 text-center text-xs text-neutral-400">
+                  No photos uploaded to Google Drive yet.
+                </div>
+              ) : (
+                <div className="divide-y divide-neutral-800 border border-neutral-800">
+                  {driveFiles.map((file) => (
+                    <div key={file.id} className="flex items-center justify-between gap-2 p-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-semibold">{file.fileName}</div>
+                        <div className="text-[11px] text-neutral-400">
+                          {formatBytes(file.sizeBytes)} · {new Date(file.createdAt).toLocaleString()}
+                        </div>
                       </div>
-                    </div>
-                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => void handlePlayDriveFile(file)}
-                        className="inline-flex items-center gap-1 border border-white bg-white px-3 py-1.5 text-xs font-semibold text-black min-h-[40px]"
+                        onClick={() => void handleViewDrivePhoto(file)}
+                        className="border border-white bg-white px-2.5 py-1.5 text-xs font-semibold text-black"
                       >
-                        <Play className="h-3.5 w-3.5" />
-                        Play
+                        View
                       </button>
                       <button
                         type="button"
                         onClick={() => setConfirmDelete({type: 'drive', id: file.id, name: file.fileName})}
-                        className="border border-neutral-700 p-2 hover:border-white min-h-[40px] min-w-[40px] flex items-center justify-center"
-                        aria-label="Delete from Google Drive"
+                        className="border border-neutral-700 p-1.5 hover:border-white"
+                        aria-label="Delete"
                       >
                         <Trash2 className="h-4 w-4" />
                       </button>
                     </div>
-                  </div>
-                ))}
-              </div>
-            ))}
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </section>
       )}
 
-      {/* Local / Internal Storage Files */}
-      {!viewCloud && (
-        <section className="space-y-3">
-          <div className="flex items-center gap-2 text-sm font-bold">
-            <HardDrive className="h-4 w-4" />
-            <span>Internal Device Storage ({localFiles.length})</span>
+      {/* LOCAL STORAGE — Zero Google sign-in shown */}
+      {storageChoice === 'local' && (
+        <section className="space-y-2">
+          <div className="flex items-center justify-between text-xs text-neutral-400">
+            <span className="inline-flex items-center gap-1.5 font-bold text-white">
+              <HardDrive className="h-4 w-4" />
+              Saved Photos ({localPhotos.length})
+            </span>
+            <button type="button" onClick={() => void loadAll()} aria-label="Refresh photos">
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            </button>
           </div>
-          {localFiles.length === 0 ? (
-            <div className="border border-neutral-800 p-5 text-center text-xs text-neutral-400">
-              No internal recordings stored in this browser yet.
+
+          {localPhotos.length === 0 ? (
+            <div className="border border-neutral-800 p-6 text-center text-xs text-neutral-400">
+              No saved photos yet. Tap &ldquo;Photo&rdquo; or &ldquo;Save&rdquo; while viewing a camera.
             </div>
           ) : (
             <div className="divide-y divide-neutral-800 border border-neutral-800">
-              {localFiles.map((item) => (
-                <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 p-3">
+              {localPhotos.map((item) => (
+                <div key={item.id} className="flex items-center justify-between gap-2 p-3">
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium">{item.fileName}</div>
-                    <div className="text-xs text-neutral-400 tabular-nums">
-                      ID:{item.cameraId} · {formatSec(item.durationSec)} · {formatBytes(item.sizeBytes)} ·{' '}
-                      {item.cloudId ? 'Synced to Google Drive' : 'Internal Only'}
+                    <div className="truncate text-xs font-semibold">{item.fileName}</div>
+                    <div className="text-[11px] text-neutral-400">
+                      ID:{item.cameraId} · {formatBytes(item.sizeBytes)}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const url = URL.createObjectURL(item.blob);
+                      setPreviewUrl({url, title: item.fileName, revoke: true});
+                    }}
+                    className="border border-white bg-white px-2.5 py-1.5 text-xs font-semibold text-black"
+                  >
+                    View
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const url = URL.createObjectURL(item.blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = item.fileName;
+                      a.click();
+                      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+                    }}
+                    className="border border-neutral-700 p-1.5 hover:border-white"
+                    aria-label="Download photo"
+                  >
+                    <Download className="h-4 w-4" />
+                  </button>
+                  {driveAuth.signedIn && !item.driveId && (
                     <button
                       type="button"
-                      onClick={() => {
-                        const url = URL.createObjectURL(item.blob);
-                        setPlayingUrl({url, title: item.fileName, revoke: true});
-                      }}
-                      className="inline-flex items-center gap-1 border border-white bg-white px-3 py-1.5 text-xs font-semibold text-black min-h-[40px]"
+                      disabled={uploadingId === item.id}
+                      onClick={() => void handleUploadLocalToDrive(item)}
+                      className="border border-neutral-700 p-1.5 hover:border-white"
+                      aria-label="Upload to Google Drive"
                     >
-                      <Play className="h-3.5 w-3.5" />
-                      Play
+                      <Upload className="h-4 w-4" />
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const url = URL.createObjectURL(item.blob);
-                        const a = document.createElement('a');
-                        a.href = url;
-                        a.download = item.fileName;
-                        a.click();
-                        window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-                      }}
-                      className="border border-neutral-700 p-2 hover:border-white min-h-[40px] min-w-[40px] flex items-center justify-center"
-                      aria-label="Download clip"
-                    >
-                      <Download className="h-4 w-4" />
-                    </button>
-                    {driveAuth.signedIn && !item.cloudId && (
-                      <button
-                        type="button"
-                        disabled={uploadingId === item.id}
-                        onClick={() => void handleUploadLocalToDrive(item)}
-                        className="inline-flex items-center gap-1 border border-neutral-600 px-3 py-1.5 text-xs hover:border-white min-h-[40px]"
-                      >
-                        <Upload className="h-3.5 w-3.5" />
-                        {uploadingId === item.id ? 'Uploading...' : 'To Drive'}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDelete({type: 'local', id: item.id, name: item.fileName})}
-                      className="border border-neutral-700 p-2 hover:border-white min-h-[40px] min-w-[40px] flex items-center justify-center"
-                      aria-label="Delete internal clip"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete({type: 'local', id: item.id, name: item.fileName})}
+                    className="border border-neutral-700 p-1.5 hover:border-white"
+                    aria-label="Delete photo"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
                 </div>
               ))}
             </div>
@@ -339,50 +361,49 @@ export const CloudStoragePanel: React.FC<CloudStoragePanelProps> = ({refreshTrig
         </section>
       )}
 
-      {/* Video Player Modal */}
-      {playingUrl && (
+      {/* Photo Preview Modal */}
+      {previewUrl && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/95 p-4">
-          <div className="w-full max-w-2xl border border-white bg-black p-4">
+          <div className="w-full max-w-lg border border-white bg-black p-4">
             <div className="flex items-center justify-between pb-3">
-              <div className="truncate text-sm font-bold">{playingUrl.title}</div>
+              <div className="truncate text-xs font-bold">{previewUrl.title}</div>
               <button
                 type="button"
                 onClick={() => {
-                  if (playingUrl.revoke) URL.revokeObjectURL(playingUrl.url);
-                  setPlayingUrl(null);
+                  if (previewUrl.revoke) URL.revokeObjectURL(previewUrl.url);
+                  setPreviewUrl(null);
                 }}
-                className="p-1"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <video src={playingUrl.url} controls autoPlay className="w-full max-h-[70vh] bg-black" />
+            <img src={previewUrl.url} alt={previewUrl.title} className="w-full max-h-[70vh] object-contain" />
           </div>
         </div>
       )}
 
-      {/* Confirmation Dialog (Mandatory for Google Drive / Local deletion) */}
+      {/* Mandatory Confirmation Dialog for Deleting Files */}
       {confirmDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/90 p-4">
           <div className="w-full max-w-sm border border-white bg-black p-5">
             <h3 className="text-base font-bold">Confirm Delete</h3>
-            <p className="mt-2 text-xs text-neutral-300 leading-relaxed">
+            <p className="mt-2 text-xs text-neutral-300">
               {confirmDelete.type === 'drive'
                 ? `Delete "${confirmDelete.name}" permanently from Google Drive?`
-                : `Delete "${confirmDelete.name}" permanently from internal device storage?`}
+                : `Delete "${confirmDelete.name}" permanently from local storage?`}
             </p>
             <div className="mt-4 flex gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmDelete(null)}
-                className="flex-1 border border-neutral-600 py-2.5 text-xs font-medium hover:border-white min-h-[44px]"
+                className="flex-1 border border-neutral-600 py-2.5 text-xs font-medium min-h-[42px]"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={executeConfirmedDelete}
-                className="flex-1 border border-white bg-white py-2.5 text-xs font-semibold text-black hover:bg-neutral-200 min-h-[44px]"
+                className="flex-1 border border-white bg-white py-2.5 text-xs font-bold text-black min-h-[42px]"
               >
                 Delete
               </button>

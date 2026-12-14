@@ -1,45 +1,57 @@
 import React, {useCallback, useEffect, useState} from 'react';
-import {Bluetooth, Camera, HardDrive, Monitor, QrCode, WifiOff} from 'lucide-react';
+import {Download} from 'lucide-react';
 import {BleConnectionState} from './lib/bluetooth';
 import {loadSavedCameras, saveCamerasList} from './lib/localStore';
-import {CameraTelemetry, SavedCameraDevice} from './types/cctv';
+import {SavedCameraDevice} from './types/cctv';
 import {BluetoothPanel} from './components/BluetoothPanel';
 import {CameraBroadcaster} from './components/CameraBroadcaster';
 import {CloudStoragePanel} from './components/CloudStoragePanel';
-import {DeviceList} from './components/DeviceList';
+import {DeviceList, ViewerConnectionMode} from './components/DeviceList';
 import {LiveViewer} from './components/LiveViewer';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {QrScannerModal} from './components/QrScannerModal';
 
 type AppRole = 'select' | 'viewer' | 'camera';
-type ViewerTab = 'devices' | 'bluetooth' | 'recordings';
+type ViewerTab = 'connect' | 'offline' | 'photos';
+
+interface ApkStatusResponse {
+  camera: {available: boolean; sizeBytes: number; url: string | null};
+  viewer: {available: boolean; sizeBytes: number; url: string | null};
+  buildEnvironment?: string;
+}
 
 export default function App() {
   const [role, setRole] = useState<AppRole>('select');
-  const [viewerTab, setViewerTab] = useState<ViewerTab>('devices');
+  const [viewerTab, setViewerTab] = useState<ViewerTab>('connect');
+  const [connectionMode, setConnectionMode] = useState<ViewerConnectionMode>('online');
+  const [offlineSection, setOfflineSection] = useState<'wifi' | 'bluetooth'>('wifi');
+
   const [devices, setDevices] = useState<SavedCameraDevice[]>(() => loadSavedCameras());
   const [showQrScanner, setShowQrScanner] = useState(false);
-  const [recordingsRefresh, setRecordingsRefresh] = useState(0);
-  const [isOnline, setIsOnline] = useState<boolean>(
-    typeof navigator !== 'undefined' ? navigator.onLine : true
-  );
+  const [photosRefresh, setPhotosRefresh] = useState(0);
+
+  // Honest APK download state from /api/apk-status
+  const [apkStatus, setApkStatus] = useState<ApkStatusResponse | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<{
+    role: 'camera' | 'viewer';
+    pct: number;
+  } | null>(null);
+  const [apkUnavailableFor, setApkUnavailableFor] = useState<'camera' | 'viewer' | null>(null);
 
   const [viewerSession, setViewerSession] = useState<
     | {mode: 'internet'; device: SavedCameraDevice}
     | {mode: 'bluetooth_pan'; stream: MediaStream; name: string}
-    | {mode: 'bluetooth_ble'; conn: BleConnectionState; frameUrl: string | null; battery: number | null}
+    | {mode: 'bluetooth_ble'; conn: BleConnectionState; frameUrl: string | null}
     | null
   >(null);
 
   useEffect(() => {
-    const onOnline = () => setIsOnline(true);
-    const onOffline = () => setIsOnline(false);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
-    };
+    fetch('/api/apk-status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: ApkStatusResponse | null) => {
+        if (data) setApkStatus(data);
+      })
+      .catch(() => {});
   }, []);
 
   const addAndWatchCamera = useCallback((roomId: string, name?: string) => {
@@ -58,11 +70,11 @@ export default function App() {
       return nextList;
     });
     setRole('viewer');
-    setViewerTab('devices');
+    setViewerTab('connect');
     setViewerSession({mode: 'internet', device: newDev});
   }, []);
 
-  // Handle ?watch=482, ?pair=482, ?mode=camera, or ?mode=viewer links
+  // Handle ?watch=123456, ?mode=camera, or ?mode=viewer
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const watchId = (params.get('watch') || params.get('pair'))?.trim().toUpperCase();
@@ -83,14 +95,6 @@ export default function App() {
       window.history.replaceState({}, '', './');
     }
   }, [addAndWatchCamera]);
-
-  const handleRemoveDevice = (roomId: string) => {
-    setDevices((prev) => {
-      const next = prev.filter((d) => d.roomId !== roomId);
-      saveCamerasList(next);
-      return next;
-    });
-  };
 
   const handleUpdateCameraMetadata = useCallback(
     (roomId: string, meta: {name?: string; address?: string | null; lat?: number | null; lng?: number | null}) => {
@@ -113,49 +117,77 @@ export default function App() {
     []
   );
 
-  const refreshStatuses = useCallback(async () => {
-    const current = loadSavedCameras();
-    if (current.length === 0 || !navigator.onLine) return;
+  const handleDownloadApk = async (target: 'camera' | 'viewer') => {
+    setApkUnavailableFor(null);
+    let latestStatus = apkStatus;
+    try {
+      const res = await fetch('/api/apk-status');
+      if (res.ok) {
+        latestStatus = (await res.json()) as ApkStatusResponse;
+        setApkStatus(latestStatus);
+      }
+    } catch {
+      // offline fallback
+    }
 
-    const updated = await Promise.all(
-      current.map(async (dev) => {
-        try {
-          const res = await fetch(`/api/rooms/${encodeURIComponent(dev.roomId)}/status`);
-          if (!res.ok) return dev;
-          const data = (await res.json()) as {
-            online: boolean;
-            cameraName: string;
-            telemetry: CameraTelemetry | null;
-            lastSnapshot: string | null;
-          };
-          return {
-            ...dev,
-            online: data.online,
-            name: data.cameraName || dev.name,
-            lastTelemetry: data.telemetry,
-            lastSnapshot: data.lastSnapshot ?? dev.lastSnapshot,
-          };
-        } catch {
-          return dev;
+    const entry = target === 'camera' ? latestStatus?.camera : latestStatus?.viewer;
+    if (!entry?.available || !entry.url) {
+      // Never fake an APK download; clearly tell the user APKs are not compiled in this environment
+      setApkUnavailableFor(target);
+      return;
+    }
+
+    try {
+      setDownloadProgress({role: target, pct: 0});
+      const response = await fetch(entry.url);
+      if (!response.ok || !response.body) {
+        setApkUnavailableFor(target);
+        setDownloadProgress(null);
+        return;
+      }
+
+      const contentLength = Number(response.headers.get('content-length') || entry.sizeBytes || 0);
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          received += value.length;
+          if (contentLength > 0) {
+            setDownloadProgress({
+              role: target,
+              pct: Math.min(100, Math.round((received / contentLength) * 100)),
+            });
+          }
         }
-      })
-    );
+      }
 
-    setDevices(updated);
-    saveCamerasList(updated);
-  }, []);
+      const blobParts = chunks.map((c) => c.slice().buffer);
+      const blob = new Blob(blobParts, {type: 'application/vnd.android.package-archive'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = target === 'camera' ? 'camera-release.apk' : 'viewer-release.apk';
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } finally {
+      setDownloadProgress(null);
+    }
+  };
 
   const handleOpenBleViewer = (
     conn: BleConnectionState,
     getLatestFrame: () => string | null,
-    onFrameSubscribe: (cb: (url: string) => void) => () => void,
-    onBatterySubscribe: (cb: (pct: number) => void) => () => void
+    onFrameSubscribe: (cb: (url: string) => void) => () => void
   ) => {
     setViewerSession({
       mode: 'bluetooth_ble',
       conn,
       frameUrl: getLatestFrame(),
-      battery: conn.battery,
     });
 
     const unsubFrame = onFrameSubscribe((url) => {
@@ -164,229 +196,178 @@ export default function App() {
       );
     });
 
-    const unsubBat = onBatterySubscribe((pct) => {
-      setViewerSession((prev) =>
-        prev && prev.mode === 'bluetooth_ble' ? {...prev, battery: pct} : prev
-      );
-    });
-
     const origDisconnect = conn.disconnect;
     conn.disconnect = () => {
       unsubFrame();
-      unsubBat();
       origDisconnect();
     };
   };
 
-  // Initial 2-Option Start Screen (Camera or Viewer — NO Viewer ID shown, NO sign-in shown)
+  // MAIN WEBSITE — ONLY TWO MAIN OPTIONS (PHONE CAMERA / CAMERA / VIEWER)
   if (role === 'select') {
     return (
-      <div className="min-h-screen bg-black text-white flex flex-col">
-        <header className="flex items-center justify-between border-b border-neutral-800 px-4 py-3">
-          <div className="text-base font-bold tracking-tight">MonoCam</div>
-          <PWAInstallButton label="Download App" />
-        </header>
+      <div className="min-h-screen bg-black text-white flex flex-col items-center justify-center p-6">
+        <main className="w-full max-w-sm space-y-6 text-center">
+          <h1 className="text-xl font-bold tracking-[0.2em]">PHONE CAMERA</h1>
 
-        <main className="flex flex-1 flex-col items-center justify-center p-6">
-          <div className="w-full max-w-md space-y-4">
-            <div className="text-center">
-              <h1 className="text-xl font-bold">Choose Mode</h1>
-              <p className="mt-1 text-xs text-neutral-400">
-                Pick Camera for the recording phone, or Viewer to monitor live.
-              </p>
-            </div>
-
+          {/* OPTION 1: CAMERA */}
+          <section className="border border-white bg-black p-5 space-y-3">
+            <h2 className="text-base font-bold tracking-widest">CAMERA</h2>
+            <p className="text-xs text-neutral-400">
+              Download the application that turns your phone into a Camera.
+            </p>
             <button
               type="button"
-              onClick={() => setRole('camera')}
-              className="flex w-full items-center justify-between border-2 border-white bg-black p-5 text-left text-white hover:bg-neutral-950 min-h-[88px]"
+              onClick={() => void handleDownloadApk('camera')}
+              className="inline-flex w-full items-center justify-center gap-2 border border-white bg-white py-3 text-xs font-bold tracking-wider text-black hover:bg-neutral-200 min-h-[46px]"
             >
-              <div>
-                <div className="text-lg font-bold">CAMERA</div>
-                <div className="mt-0.5 text-xs text-neutral-400">
-                  Show QR &amp; 3-digit ID, authorize viewer, screen-off recording
-                </div>
-              </div>
-              <Camera className="h-8 w-8 shrink-0" />
+              <Download className="h-4 w-4" />
+              {downloadProgress?.role === 'camera'
+                ? `DOWNLOADING ${downloadProgress.pct}%`
+                : 'DOWNLOAD CAMERA APP'}
             </button>
 
-            <button
-              type="button"
-              onClick={() => setRole('viewer')}
-              className="flex w-full items-center justify-between border-2 border-white bg-white p-5 text-left text-black hover:bg-neutral-200 min-h-[88px]"
-            >
-              <div>
-                <div className="text-lg font-bold">VIEWER</div>
-                <div className="mt-0.5 text-xs text-neutral-700">
-                  Scan QR or enter Camera ID · live controls &amp; offline BT/Hotspot
+            {apkUnavailableFor === 'camera' && (
+              <div className="border border-neutral-700 bg-neutral-950 p-3 text-left text-xs space-y-2">
+                <p className="text-neutral-300">
+                  Compiled Android APK is not built in this web container (Android SDK / Gradle is required to build <span className="font-mono">.apk</span> files from the included <span className="font-mono">android/</span> project).
+                </p>
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRole('camera')}
+                    className="w-full border border-white bg-white py-2 text-xs font-bold text-black min-h-[40px]"
+                  >
+                    Open Live Camera App Now
+                  </button>
+                  <PWAInstallButton label="Install Camera Web App" />
                 </div>
               </div>
-              <Monitor className="h-8 w-8 shrink-0" />
+            )}
+          </section>
+
+          {/* OPTION 2: VIEWER */}
+          <section className="border border-white bg-black p-5 space-y-3">
+            <h2 className="text-base font-bold tracking-widest">VIEWER</h2>
+            <p className="text-xs text-neutral-400">
+              Download the application that allows you to connect to a Camera phone.
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleDownloadApk('viewer')}
+              className="inline-flex w-full items-center justify-center gap-2 border border-white bg-white py-3 text-xs font-bold tracking-wider text-black hover:bg-neutral-200 min-h-[46px]"
+            >
+              <Download className="h-4 w-4" />
+              {downloadProgress?.role === 'viewer'
+                ? `DOWNLOADING ${downloadProgress.pct}%`
+                : 'DOWNLOAD VIEWER APP'}
             </button>
-          </div>
+
+            {apkUnavailableFor === 'viewer' && (
+              <div className="border border-neutral-700 bg-neutral-950 p-3 text-left text-xs space-y-2">
+                <p className="text-neutral-300">
+                  Compiled Android APK is not built in this web container (Android SDK / Gradle is required to build <span className="font-mono">.apk</span> files from the included <span className="font-mono">android/</span> project).
+                </p>
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRole('viewer')}
+                    className="w-full border border-white bg-white py-2 text-xs font-bold text-black min-h-[40px]"
+                  >
+                    Open Live Viewer App Now
+                  </button>
+                  <PWAInstallButton label="Install Viewer Web App" />
+                </div>
+              </div>
+            )}
+          </section>
         </main>
       </div>
     );
   }
 
-  // Fullscreen Camera Mode
+  // CAMERA APP
   if (role === 'camera') {
     return <CameraBroadcaster onClose={() => setRole('select')} />;
   }
 
-  // Viewer Mode (No Viewer ID; has Download Viewer App, QR/ID connect, offline BT/Hotspot, & all controls)
+  // VIEWER APP
   return (
     <div className="min-h-screen bg-black text-white flex flex-col">
-      <header className="sticky top-0 z-20 flex items-center justify-between gap-3 border-b border-neutral-800 bg-black px-4 py-3">
-        <div className="flex items-center gap-3">
+      <header className="flex items-center justify-between border-b border-neutral-800 px-4 py-3">
+        <span className="text-sm font-bold tracking-widest">VIEWER</span>
+        <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setRole('select')}
-            className="text-base font-bold tracking-tight whitespace-nowrap shrink-0 hover:underline"
-          >
-            MonoCam
-          </button>
-          <span className="text-xs font-mono text-neutral-400 hidden sm:inline">VIEWER</span>
-        </div>
-
-        <nav className="hidden sm:flex items-center gap-6 text-xs font-medium text-neutral-400">
-          <button
-            type="button"
-            onClick={() => setViewerTab('devices')}
-            className={`whitespace-nowrap shrink-0 pb-0.5 ${
-              viewerTab === 'devices' ? 'border-b border-white text-white font-semibold' : 'hover:text-white'
+            onClick={() => setViewerTab('connect')}
+            className={`px-2.5 py-1 text-xs ${
+              viewerTab === 'connect' ? 'border-b border-white font-bold text-white' : 'text-neutral-400'
             }`}
           >
-            Cameras
+            Connect
           </button>
           <button
             type="button"
-            onClick={() => setViewerTab('bluetooth')}
-            className={`whitespace-nowrap shrink-0 pb-0.5 ${
-              viewerTab === 'bluetooth' ? 'border-b border-white text-white font-semibold' : 'hover:text-white'
+            onClick={() => setViewerTab('photos')}
+            className={`px-2.5 py-1 text-xs ${
+              viewerTab === 'photos' ? 'border-b border-white font-bold text-white' : 'text-neutral-400'
             }`}
           >
-            Offline BT / Hotspot
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewerTab('recordings')}
-            className={`whitespace-nowrap shrink-0 pb-0.5 ${
-              viewerTab === 'recordings' ? 'border-b border-white text-white font-semibold' : 'hover:text-white'
-            }`}
-          >
-            Recordings
-          </button>
-        </nav>
-
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowQrScanner(true)}
-            className="inline-flex items-center gap-1.5 border border-white bg-white px-3 py-2 text-xs font-semibold text-black hover:bg-neutral-200 min-h-[40px]"
-          >
-            <QrCode className="h-3.5 w-3.5" />
-            Scan QR
+            Photos
           </button>
           <button
             type="button"
             onClick={() => setRole('select')}
-            className="border border-neutral-700 px-3 py-2 text-xs text-white hover:border-white min-h-[40px]"
+            className="border border-neutral-700 px-2.5 py-1 text-xs hover:border-white"
           >
-            Switch
+            Exit
           </button>
         </div>
       </header>
 
-      {/* Download Viewer App + Offline Banner */}
-      <div className="border-b border-neutral-900 bg-neutral-950 px-4 py-2">
-        <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2">
-          <span className="text-[11px] text-neutral-400">
-            {isOnline
-              ? 'Install Viewer App for offline Bluetooth / Hotspot viewing:'
-              : 'Offline Mode — use Bluetooth / Hotspot tab to connect locally.'}
-          </span>
-          <PWAInstallButton label="Download Viewer App" />
-        </div>
-      </div>
-
-      {!isOnline && (
-        <div className="border-b border-white bg-white px-4 py-1.5 text-center text-xs font-semibold text-black">
-          <WifiOff className="inline h-3.5 w-3.5 mr-1.5" />
-          No Internet — Use &ldquo;Offline BT / Hotspot&rdquo; to view nearby cameras
-        </div>
-      )}
-
-      <main className="flex-1 pb-20 sm:pb-6">
-        {viewerTab === 'devices' && (
+      <main className="flex-1">
+        {viewerTab === 'connect' && (
           <DeviceList
+            connectionMode={connectionMode}
+            onChangeConnectionMode={setConnectionMode}
             devices={devices}
-            onAddDevice={(id, name) => addAndWatchCamera(id, name)}
-            onRemoveDevice={handleRemoveDevice}
-            onWatchDevice={(device) => setViewerSession({mode: 'internet', device})}
+            onConnectById={(id) => addAndWatchCamera(id)}
             onOpenQrScanner={() => setShowQrScanner(true)}
-            onRefreshStatuses={refreshStatuses}
+            onOpenWifiOffline={() => {
+              setOfflineSection('wifi');
+              setViewerTab('offline');
+            }}
+            onOpenBluetooth={() => {
+              setOfflineSection('bluetooth');
+              setViewerTab('offline');
+            }}
           />
         )}
 
-        {viewerTab === 'bluetooth' && (
-          <BluetoothPanel
-            onOpenBleViewer={handleOpenBleViewer}
-            onOpenOfflinePanViewer={(stream, name) =>
-              setViewerSession({mode: 'bluetooth_pan', stream, name})
-            }
-          />
+        {viewerTab === 'offline' && (
+          <div className="space-y-2">
+            <div className="mx-auto max-w-md px-4 pt-3">
+              <button
+                type="button"
+                onClick={() => setViewerTab('connect')}
+                className="text-xs text-neutral-400 hover:text-white underline"
+              >
+                &larr; Back to Connection Options
+              </button>
+            </div>
+            <BluetoothPanel
+              initialSection={offlineSection}
+              onOpenBleViewer={handleOpenBleViewer}
+              onOpenOfflinePanViewer={(stream, name) =>
+                setViewerSession({mode: 'bluetooth_pan', stream, name})
+              }
+            />
+          </div>
         )}
 
-        {viewerTab === 'recordings' && <CloudStoragePanel refreshTrigger={recordingsRefresh} />}
+        {viewerTab === 'photos' && <CloudStoragePanel refreshTrigger={photosRefresh} />}
       </main>
 
-      {/* Mobile Bottom Navigation */}
-      <nav className="fixed bottom-0 left-0 right-0 z-20 grid grid-cols-4 border-t border-neutral-800 bg-black sm:hidden">
-        <button
-          type="button"
-          onClick={() => setViewerTab('devices')}
-          className={`flex flex-col items-center justify-center py-2.5 text-[10px] min-h-[54px] ${
-            viewerTab === 'devices' ? 'bg-white text-black font-bold' : 'text-neutral-400'
-          }`}
-        >
-          <Monitor className="h-4 w-4 mb-0.5" />
-          <span>Cameras</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setShowQrScanner(true)}
-          className="flex flex-col items-center justify-center py-2.5 text-[10px] text-neutral-400 min-h-[54px]"
-        >
-          <QrCode className="h-4 w-4 mb-0.5" />
-          <span>Scan QR</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setViewerTab('bluetooth')}
-          className={`flex flex-col items-center justify-center py-2.5 text-[10px] min-h-[54px] ${
-            viewerTab === 'bluetooth' ? 'bg-white text-black font-bold' : 'text-neutral-400'
-          }`}
-        >
-          <Bluetooth className="h-4 w-4 mb-0.5" />
-          <span>Offline BT</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setViewerTab('recordings')}
-          className={`flex flex-col items-center justify-center py-2.5 text-[10px] min-h-[54px] ${
-            viewerTab === 'recordings' ? 'bg-white text-black font-bold' : 'text-neutral-400'
-          }`}
-        >
-          <HardDrive className="h-4 w-4 mb-0.5" />
-          <span>Recordings</span>
-        </button>
-      </nav>
-
-      {/* Real QR Scanner Modal */}
       {showQrScanner && (
         <QrScannerModal
           onDetected={(roomId) => {
@@ -397,7 +378,6 @@ export default function App() {
         />
       )}
 
-      {/* Fullscreen Live Viewer */}
       {viewerSession?.mode === 'internet' && (
         <LiveViewer
           mode="internet"
@@ -409,21 +389,18 @@ export default function App() {
           onCameraMetadata={(meta) =>
             handleUpdateCameraMetadata(viewerSession.device.roomId, meta)
           }
-          onRecordingSaved={() => setRecordingsRefresh((c) => c + 1)}
-          onClose={() => {
-            setViewerSession(null);
-            void refreshStatuses();
-          }}
+          onPhotoSaved={() => setPhotosRefresh((c) => c + 1)}
+          onClose={() => setViewerSession(null)}
         />
       )}
 
       {viewerSession?.mode === 'bluetooth_pan' && (
         <LiveViewer
           mode="bluetooth_pan"
-          roomId="OFFLINE"
+          roomId="LOCAL"
           cameraName={viewerSession.name}
           externalStream={viewerSession.stream}
-          onRecordingSaved={() => setRecordingsRefresh((c) => c + 1)}
+          onPhotoSaved={() => setPhotosRefresh((c) => c + 1)}
           onClose={() => {
             viewerSession.stream.getTracks().forEach((t) => t.stop());
             setViewerSession(null);
@@ -437,9 +414,8 @@ export default function App() {
           roomId={viewerSession.conn.deviceId}
           cameraName={viewerSession.conn.deviceName}
           bleFrameUrl={viewerSession.frameUrl}
-          bleBattery={viewerSession.battery}
           onSendBleCommand={viewerSession.conn.sendCommand}
-          onRecordingSaved={() => setRecordingsRefresh((c) => c + 1)}
+          onPhotoSaved={() => setPhotosRefresh((c) => c + 1)}
           onClose={() => {
             viewerSession.conn.disconnect();
             setViewerSession(null);
