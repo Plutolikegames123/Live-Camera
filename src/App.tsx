@@ -46,13 +46,27 @@ export default function App() {
   >(null);
 
   useEffect(() => {
-    fetch('/api/apk-status')
+    fetch('./api/apk-status')
       .then((r) => (r.ok ? r.json() : null))
       .then((data: ApkStatusResponse | null) => {
-        if (data) setApkStatus(data);
+        if (data && typeof data === 'object' && data.camera && data.viewer) {
+          setApkStatus(data);
+        }
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    const manifestLink = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
+    if (!manifestLink) return;
+    if (role === 'camera') {
+      manifestLink.href = './manifest-camera.webmanifest';
+    } else if (role === 'viewer') {
+      manifestLink.href = './manifest-viewer.webmanifest';
+    } else {
+      manifestLink.href = './manifest.webmanifest';
+    }
+  }, [role]);
 
   const addAndWatchCamera = useCallback((roomId: string, name?: string) => {
     const cleanId = roomId.trim().toUpperCase();
@@ -119,19 +133,42 @@ export default function App() {
 
   const handleDownloadApk = async (target: 'camera' | 'viewer') => {
     setApkUnavailableFor(null);
-    let latestStatus = apkStatus;
+    const fileName = target === 'camera' ? 'camera-release.apk' : 'viewer-release.apk';
+    let downloadUrl: string | null = null;
+    let expectedBytes = 0;
+
     try {
-      const res = await fetch('/api/apk-status');
-      if (res.ok) {
-        latestStatus = (await res.json()) as ApkStatusResponse;
+      const res = await fetch('./api/apk-status');
+      if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+        const latestStatus = (await res.json()) as ApkStatusResponse;
         setApkStatus(latestStatus);
+        const entry = target === 'camera' ? latestStatus.camera : latestStatus.viewer;
+        if (entry?.available && entry.url) {
+          downloadUrl = entry.url.startsWith('/') ? `.${entry.url}` : entry.url;
+          expectedBytes = entry.sizeBytes;
+        }
       }
     } catch {
-      // offline fallback
+      // static host or offline
     }
 
-    const entry = target === 'camera' ? latestStatus?.camera : latestStatus?.viewer;
-    if (!entry?.available || !entry.url) {
+    // Fallback check for static hosts (e.g. GitHub Pages) serving public/downloads/*.apk
+    if (!downloadUrl) {
+      try {
+        const staticUrl = `./downloads/${fileName}`;
+        const head = await fetch(staticUrl, {method: 'HEAD'});
+        const ctype = head.headers.get('content-type') || '';
+        const clen = Number(head.headers.get('content-length') || 0);
+        if (head.ok && !ctype.includes('text/html') && clen > 1024) {
+          downloadUrl = staticUrl;
+          expectedBytes = clen;
+        }
+      } catch {
+        // not hosted statically either
+      }
+    }
+
+    if (!downloadUrl) {
       // Never fake an APK download; clearly tell the user APKs are not compiled in this environment
       setApkUnavailableFor(target);
       return;
@@ -139,14 +176,15 @@ export default function App() {
 
     try {
       setDownloadProgress({role: target, pct: 0});
-      const response = await fetch(entry.url);
-      if (!response.ok || !response.body) {
+      const response = await fetch(downloadUrl);
+      const rtype = response.headers.get('content-type') || '';
+      if (!response.ok || !response.body || rtype.includes('text/html')) {
         setApkUnavailableFor(target);
         setDownloadProgress(null);
         return;
       }
 
-      const contentLength = Number(response.headers.get('content-length') || entry.sizeBytes || 0);
+      const contentLength = Number(response.headers.get('content-length') || expectedBytes || 0);
       const reader = response.body.getReader();
       const chunks: Uint8Array[] = [];
       let received = 0;
@@ -230,17 +268,23 @@ export default function App() {
             {apkUnavailableFor === 'camera' && (
               <div className="border border-neutral-700 bg-neutral-950 p-3 text-left text-xs space-y-2">
                 <p className="text-neutral-300">
-                  Compiled Android APK is not built in this web container (Android SDK / Gradle is required to build <span className="font-mono">.apk</span> files from the included <span className="font-mono">android/</span> project).
+                  The <span className="font-mono">.apk</span> file is not compiled inside this web server yet (Android SDK/Gradle cannot run in this Node sandbox; push to GitHub to auto-build APKs via <span className="font-mono">.github/workflows/build-apks.yml</span>).
+                </p>
+                <p className="text-neutral-400">
+                  Right now, you can install Camera directly on this phone as a standalone offline app:
                 </p>
                 <div className="flex flex-col gap-2">
                   <button
                     type="button"
-                    onClick={() => setRole('camera')}
+                    onClick={() => {
+                      window.history.replaceState({}, '', './?mode=camera');
+                      setRole('camera');
+                    }}
                     className="w-full border border-white bg-white py-2 text-xs font-bold text-black min-h-[40px]"
                   >
-                    Open Live Camera App Now
+                    Open Camera App Now
                   </button>
-                  <PWAInstallButton label="Install Camera Web App" />
+                  <PWAInstallButton label="Install Camera App on Phone" prominent />
                 </div>
               </div>
             )}
@@ -266,17 +310,23 @@ export default function App() {
             {apkUnavailableFor === 'viewer' && (
               <div className="border border-neutral-700 bg-neutral-950 p-3 text-left text-xs space-y-2">
                 <p className="text-neutral-300">
-                  Compiled Android APK is not built in this web container (Android SDK / Gradle is required to build <span className="font-mono">.apk</span> files from the included <span className="font-mono">android/</span> project).
+                  The <span className="font-mono">.apk</span> file is not compiled inside this web server yet (Android SDK/Gradle cannot run in this Node sandbox; push to GitHub to auto-build APKs via <span className="font-mono">.github/workflows/build-apks.yml</span>).
+                </p>
+                <p className="text-neutral-400">
+                  Right now, you can install Viewer directly on this phone as a standalone offline app:
                 </p>
                 <div className="flex flex-col gap-2">
                   <button
                     type="button"
-                    onClick={() => setRole('viewer')}
+                    onClick={() => {
+                      window.history.replaceState({}, '', './?mode=viewer');
+                      setRole('viewer');
+                    }}
                     className="w-full border border-white bg-white py-2 text-xs font-bold text-black min-h-[40px]"
                   >
-                    Open Live Viewer App Now
+                    Open Viewer App Now
                   </button>
-                  <PWAInstallButton label="Install Viewer Web App" />
+                  <PWAInstallButton label="Install Viewer App on Phone" prominent />
                 </div>
               </div>
             )}

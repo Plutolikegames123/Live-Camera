@@ -14,7 +14,9 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
-        buildConfigField("String", "SIGNALING_WS_URL", "\"wss://YOUR-SERVER-HOST/ws\"")
+        val wsUrl = (project.findProperty("SIGNALING_WS_URL") as? String)
+            ?: "wss://ais-pre-wkvj6dhqdgtxifkwl4lmgh-46001896443.asia-east1.run.app/ws"
+        buildConfigField("String", "SIGNALING_WS_URL", "\"$wsUrl\"")
     }
 
     buildTypes {
@@ -25,15 +27,6 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-        }
-    }
-
-    splits {
-        abi {
-            isEnable = true
-            reset()
-            include("arm64-v8a", "armeabi-v7a")
-            isUniversalApk = false
         }
     }
 

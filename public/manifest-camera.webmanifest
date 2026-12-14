@@ -1,0 +1,25 @@
+{
+  "id": "./?mode=camera",
+  "name": "MonoCam Camera",
+  "short_name": "Camera",
+  "description": "Turns your phone into a MonoCam Camera with QR pairing and Screen-Off mode.",
+  "theme_color": "#000000",
+  "background_color": "#000000",
+  "display": "standalone",
+  "start_url": "./?mode=camera",
+  "scope": "./",
+  "icons": [
+    {
+      "src": "./pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

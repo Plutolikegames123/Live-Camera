@@ -7,17 +7,20 @@ This folder contains two separate native Android modules configured for minimal 
 
 ## Building the APK Files
 
-Requires Android Studio / Android SDK 34 + JDK 17:
+### Option A — Automatic Cloud Build via GitHub Actions (No PC / Android Studio Needed)
+Push this repository to GitHub (`main` branch). The workflow `.github/workflows/build-apks.yml` automatically compiles, signs, and places both APKs into `public/downloads/camera-release.apk` and `public/downloads/viewer-release.apk` so the main website downloads them directly when clicked.
+
+### Option B — Local Build (Requires Android Studio / Android SDK 34 + JDK 17)
 
 ```bash
 cd android
-./gradlew :camera:assembleRelease :viewer:assembleRelease
+gradle :camera:assembleRelease :viewer:assembleRelease
 ```
 
-Copy the resulting APKs into `public/downloads/` so the main download website serves them automatically with progress:
+Copy and sign the resulting APKs into `public/downloads/` so the main download website serves them automatically with progress:
 
-- `android/camera/build/outputs/apk/release/camera-arm64-v8a-release.apk` -> `public/downloads/camera-release.apk`
-- `android/viewer/build/outputs/apk/release/viewer-arm64-v8a-release.apk` -> `public/downloads/viewer-release.apk`
+- `public/downloads/camera-release.apk`
+- `public/downloads/viewer-release.apk`
 
 ## Online Signaling Server
 

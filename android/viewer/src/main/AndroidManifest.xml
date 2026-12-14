@@ -11,9 +11,10 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@drawable/ic_monocam_viewer"
         android:label="MonoCam Viewer"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@style/Theme.AppCompat.NoActionBar">
 
         <activity
             android:name=".MainActivity"
