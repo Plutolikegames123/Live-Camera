@@ -1,0 +1,6 @@
+{
+  "name": "MonoCam CCTV",
+  "description": "Plain black-and-white CCTV camera and live viewer for repurposing old phones over ultra-low-bandwidth internet, Bluetooth, and Google Drive cloud storage.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
